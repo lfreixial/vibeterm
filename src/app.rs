@@ -4,6 +4,7 @@ use alacritty_terminal::{
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::TermMode,
+    vi_mode::ViMotion,
 };
 use anyhow::{Context, Result};
 use arboard::{Clipboard, GetExtLinux, LinuxClipboardKind, SetExtLinux};
@@ -421,6 +422,72 @@ impl State {
             self.clipboard(ClipboardCommand::Copy(text, primary));
         }
     }
+    fn finish_keyboard_selection(&mut self) {
+        let mut term = self.session().terminal.lock();
+        if term.mode().contains(TermMode::VI) {
+            term.toggle_vi_mode();
+            term.selection = None;
+            drop(term);
+            self.notice = None;
+            self.redraw();
+        }
+    }
+
+    fn extend_keyboard_selection(&mut self, key: &Key) {
+        let mut term = self.session().terminal.lock();
+        let motion = match key.as_ref() {
+            Key::Named(NamedKey::ArrowLeft) | Key::Character("h") => ViMotion::Left,
+            Key::Named(NamedKey::ArrowRight) | Key::Character("l") => ViMotion::Right,
+            Key::Named(NamedKey::ArrowUp) | Key::Character("k") => ViMotion::Up,
+            Key::Named(NamedKey::ArrowDown) | Key::Character("j") => ViMotion::Down,
+            Key::Named(NamedKey::Home) | Key::Character("0") => ViMotion::First,
+            Key::Named(NamedKey::End) | Key::Character("$") => ViMotion::Last,
+            Key::Character(brace @ ("{" | "}")) => {
+                let previous = brace == "{";
+                let boundary = self
+                    .session()
+                    .shared
+                    .commands
+                    .lock()
+                    .unwrap()
+                    .copy_boundary(&term, previous);
+                if let Some(point) = boundary {
+                    term.vi_goto_point(point);
+                    drop(term);
+                    self.redraw();
+                    return;
+                }
+                if previous {
+                    ViMotion::ParagraphUp
+                } else {
+                    ViMotion::ParagraphDown
+                }
+            }
+            Key::Character("w") => ViMotion::WordRight,
+            Key::Character("b") => ViMotion::WordLeft,
+            key => {
+                let mut point = term.vi_mode_cursor.point;
+                let page = term.screen_lines() as i32;
+                point.line = match key {
+                    Key::Named(NamedKey::PageUp) => (point.line - page).max(term.topmost_line()),
+                    Key::Named(NamedKey::PageDown) => {
+                        (point.line + page).min(term.bottommost_line())
+                    }
+                    Key::Character("g") => term.topmost_line(),
+                    Key::Character("G") => term.bottommost_line(),
+                    _ => return,
+                };
+                term.vi_goto_point(point);
+                drop(term);
+                self.redraw();
+                return;
+            }
+        };
+        term.vi_motion(motion);
+        drop(term);
+        self.redraw();
+    }
+
     fn scroll(&mut self, scroll: Scroll) {
         self.session().terminal.lock().scroll_display(scroll);
         self.redraw();
@@ -655,7 +722,21 @@ impl State {
                     );
                 }
             }
-            Action::Copy => self.copy(false),
+            Action::SelectText => {
+                let mut term = self.session().terminal.lock();
+                if !term.mode().contains(TermMode::VI) {
+                    term.toggle_vi_mode();
+                }
+                term.selection = None;
+                drop(term);
+                self.notice(
+                    "Copy mode · click or move to the start · v to start selecting · Esc to cancel",
+                );
+            }
+            Action::Copy => {
+                self.copy(false);
+                self.finish_keyboard_selection();
+            }
             Action::Paste => {
                 self.clipboard(ClipboardCommand::Paste(self.workspace.active(), false))
             }
@@ -1179,7 +1260,7 @@ impl ApplicationHandler<Event> for App {
                         *selected = 0;
                     }
                     state.redraw();
-                } else {
+                } else if !state.mode().contains(TermMode::VI) {
                     state.send(text.into_bytes());
                 }
             }
@@ -1268,12 +1349,46 @@ impl ApplicationHandler<Event> for App {
                     }
                     return;
                 }
-                if let Some(action) = actions::resolve(
+                let action = actions::resolve(
                     key,
                     &input::latin(&event.key_without_modifiers(), event.physical_key, mods),
                     mods,
                     &self.config.keybindings,
-                ) {
+                );
+                if state.mode().contains(TermMode::VI) {
+                    if mods.is_empty() && key.as_ref() == Key::Character("v") {
+                        if event.repeat {
+                            return;
+                        }
+                        let mut term = state.session().terminal.lock();
+                        if term.selection.is_none() {
+                            let mut selection = Selection::new(
+                                SelectionType::Simple,
+                                term.vi_mode_cursor.point,
+                                Side::Left,
+                            );
+                            selection.include_all();
+                            term.selection = Some(selection);
+                            drop(term);
+                            state.notice(
+                                "Selecting · click or move to the end · y to copy · Esc to cancel",
+                            );
+                        }
+                    } else if (action == Some(Action::Copy)
+                        || (mods.is_empty() && key.as_ref() == Key::Character("y")))
+                        && state.session().terminal.lock().selection.is_some()
+                    {
+                        state.action(Action::Copy, &mut self.config);
+                    } else if *key == Key::Named(NamedKey::Escape) {
+                        state.finish_keyboard_selection();
+                    } else if !mods.intersects(
+                        ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
+                    ) {
+                        state.extend_keyboard_selection(key);
+                    }
+                    return;
+                }
+                if let Some(action) = action {
                     state.action(action, &mut self.config);
                     if state.workspace.tabs.is_empty() {
                         event_loop.exit();
@@ -1379,6 +1494,7 @@ impl ApplicationHandler<Event> for App {
                     && state
                         .active_rect()
                         .contains(position.x as f32, position.y as f32)
+                    && !state.mode().contains(TermMode::VI)
                     && state.reporting()
                     && (state.mode().contains(TermMode::MOUSE_MOTION)
                         || (state.mode().contains(TermMode::MOUSE_DRAG) && state.pressed.is_some()))
@@ -1464,6 +1580,18 @@ impl ApplicationHandler<Event> for App {
                         state.workspace.focus(id);
                         state.refocus();
                     }
+                }
+                if state.mode().contains(TermMode::VI) && button == MouseButton::Left {
+                    if pressed
+                        && state
+                            .active_rect()
+                            .contains(state.mouse.x as f32, state.mouse.y as f32)
+                    {
+                        let (point, _) = state.point();
+                        state.session().terminal.lock().vi_goto_point(point);
+                        state.redraw();
+                    }
+                    return;
                 }
                 if pressed
                     && button == MouseButton::Left
@@ -1585,7 +1713,9 @@ impl ApplicationHandler<Event> for App {
                 if lines == 0 {
                     return;
                 }
-                if state.reporting() {
+                if state.mode().contains(TermMode::VI) {
+                    state.scroll(Scroll::Delta(lines));
+                } else if state.reporting() {
                     let (col, row) = state.cell();
                     for _ in 0..lines.abs() {
                         state.report(input::mouse(
@@ -1640,10 +1770,13 @@ impl ApplicationHandler<Event> for App {
                     .map(|(id, _)| {
                         let pane = state.panes.get_mut(id).unwrap();
                         pane.session.shared.dirty.store(false, Ordering::Release);
+                        let mut term = pane.session.terminal.lock();
+                        let cursor_visible =
+                            *id == active && (state.blink_on || term.mode().contains(TermMode::VI));
                         pane.snapshot.update(
-                            &mut pane.session.terminal.lock(),
+                            &mut term,
                             &palette,
-                            state.blink_on && *id == active,
+                            cursor_visible,
                             state.focused,
                             if *id == active { &state.preedit } else { "" },
                         )

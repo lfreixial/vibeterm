@@ -54,7 +54,8 @@ Shell exit closes its pane unless `--hold` is set; closing the last pane closes 
 Bash and Zsh panes automatically get command navigation and output copying:
 
 - **Ctrl+Shift+Up / Down:** jump to the previous / next command in scrollback.
-- **Ctrl+Shift+Y:** copy the last completed command's output, without its command or prompt.
+- **Ctrl+Shift+Y:** enter copy mode. Click or move to the starting cell and press v to anchor the highlight. Click the ending cell, adjust with arrows or h/j/k/l, jump by page with Page Up/Down, or use g/G for the first/last scrollback row. With shell integration, { jumps back to a prompt and } jumps to the end of the line before the next prompt. Without a prompt boundary in that direction, the braces move by blank-line paragraphs. Press y or Ctrl+Shift+C to copy, or Esc to cancel.
+- **Ctrl+Shift+U:** copy the last completed command's output, without its command or prompt.
 - All three actions also appear in the command palette (**Ctrl+Shift+P**).
 
 Your startup files are read as usual and are never edited. Set `shell_integration = false`

@@ -9,7 +9,7 @@ with `shell_integration = false`; this takes effect for new panes.
 | --- | --- |
 | Previous command | Ctrl+Shift+Up |
 | Next command / return to bottom | Ctrl+Shift+Down |
-| Copy last command output | Ctrl+Shift+Y |
+| Copy last command output | Ctrl+Shift+U |
 
 The command palette exposes the same actions. Override `previous_command`,
 `next_command`, or `copy_last_output` in `[keybindings]` as usual. Commands already
@@ -80,7 +80,7 @@ measurement. The fixture excludes command completion/extraction. Reproduce with
 panes bypasses the tracking handler and its mutex entirely.
 
 The X11 smoke test (`scripts/x11-smoke.py target/release/vibeterm --shell`) verified
-automatic Bash setup, exact clipboard text through both Ctrl+Shift+Y and the palette,
+automatic Bash setup, exact clipboard text through both Ctrl+Shift+U and the palette,
 navigation back to a responsive shell, and clean exit. The navigation screenshot
 was inspected: the selected command and its first output line were at the viewport
 start. Real Zsh was verified through PTY tests; custom prompt frameworks and native

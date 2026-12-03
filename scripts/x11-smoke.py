@@ -222,10 +222,20 @@ try:
         assert helper.exists(), "Build examples/clipboard_probe first"
         type_text("printf 'shell-copy\\n'\n")
         time.sleep(0.3)
-        key(ord("Y"), 5)
+        key(ord("U"), 5)
         time.sleep(0.2)
         copied = subprocess.check_output([str(helper)], env=env, text=True)
         assert copied == "shell-copy\n\n", repr(copied)
+        key(ord("Y"), 5)
+        key(ord("{"))  # Beginning of the current prompt.
+        key(ord("{"))  # Beginning of the executed command.
+        key(ord("j"))  # First output row.
+        key(ord("v"))
+        key(ord("}"))
+        key(ord("y"))
+        time.sleep(0.2)
+        copied = subprocess.check_output([str(helper)], env=env, text=True)
+        assert copied.rstrip("\n") == "shell-copy", repr(copied)
         type_text("printf 'palette-copy\\n'\n")
         time.sleep(0.3)
         key(ord("P"), 5)
@@ -261,6 +271,16 @@ try:
         primary = subprocess.check_output([str(helper), "primary"], env=env, text=True).strip()
         assert primary == "copyme", "Primary selection did not contain the test selection"
         print("PASS: drag selection, clipboard copy, and primary selection", flush=True)
+        key(ord("Y"), 5)
+        mouse(4, 14, 24)
+        mouse(5, 14, 24)
+        key(ord("v"))  # Anchor at the clicked cell, not the shell prompt.
+        key(0xff53)  # Right extends one cell.
+        key(ord("y"))
+        time.sleep(0.3)
+        copied = subprocess.check_output([str(helper)], env=env, text=True)
+        assert copied == "co", repr(copied)
+        print("PASS: click extends keyboard selection and arrows continue from the click", flush=True)
     if helper.exists() and ("--pointer" in sys.argv or "--clipboard" in sys.argv):
         owner = subprocess.Popen([str(helper), "copy", "printf paste-ok > paste.txt"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:

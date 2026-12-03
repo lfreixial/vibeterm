@@ -7,7 +7,7 @@ use alacritty_terminal::{
     grid::{Dimensions, Indexed},
     index::{Column, Line, Point},
     selection::SelectionRange,
-    term::{TermDamage, cell::Flags, color::Colors},
+    term::{TermDamage, TermMode, cell::Flags, color::Colors},
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor},
 };
 use anyhow::{Context, Result};
@@ -118,6 +118,8 @@ pub struct Snapshot {
     pub offset: usize,
     pub columns: usize,
     pub preedit: String,
+    copy_mode: bool,
+    trailing_cursor_cells: usize,
     selection: Option<SelectionRange>,
     palette: Palette,
 }
@@ -145,18 +147,39 @@ impl Snapshot {
         );
         let lines = term.screen_lines();
         let cursor_row = content.cursor.point.line.0 + content.display_offset as i32;
+        let copy_mode = content.mode.contains(TermMode::VI);
+        let cursor_shape = if copy_mode {
+            CursorShape::Beam
+        } else if !focused && content.cursor.shape == CursorShape::Block {
+            CursorShape::HollowBlock
+        } else {
+            content.cursor.shape
+        };
         let cursor = (cursor_visible
             && cursor_row >= 0
             && cursor_row < lines as i32
-            && content.cursor.shape != CursorShape::Hidden)
+            && cursor_shape != CursorShape::Hidden)
             .then_some((
                 content.cursor.point.column.0,
                 cursor_row.max(0) as usize,
-                match content.cursor.shape {
-                    CursorShape::Block if !focused => CursorShape::HollowBlock,
-                    shape => shape,
-                },
+                cursor_shape,
             ));
+        // Vim includes the endpoint character. Put the beam on its outer edge.
+        let trailing_cursor_cells = if copy_mode
+            && content.selection.is_some_and(|range| {
+                term.vi_mode_cursor.point >= range.end || content.cursor.point == range.end
+            }) {
+            if term.grid()[content.cursor.point]
+                .flags
+                .contains(Flags::WIDE_CHAR)
+            {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        };
         // Selection, colours and geometry are not engine damage; any change repaints all.
         let full = engine.is_none()
             || self.rows.len() != lines
@@ -166,7 +189,11 @@ impl Snapshot {
             || self.palette != *palette
             || self.selection != content.selection;
         let mut rows = engine.unwrap_or_default();
-        if cursor != self.cursor || preedit != self.preedit {
+        if cursor != self.cursor
+            || copy_mode != self.copy_mode
+            || trailing_cursor_cells != self.trailing_cursor_cells
+            || preedit != self.preedit
+        {
             rows.extend(self.cursor.iter().chain(&cursor).map(|&(_, row, _)| row));
         }
         rows.retain(|&row| row < lines);
@@ -174,7 +201,6 @@ impl Snapshot {
         rows.dedup();
         let selection = content.selection;
         let cursor_point = content.cursor.point;
-        let cursor_shape = content.cursor.shape;
         let colors = content.colors;
         let offset = content.display_offset;
         self.rows.resize_with(lines, Vec::new);
@@ -240,6 +266,8 @@ impl Snapshot {
             }
         }
         self.cursor = cursor;
+        self.copy_mode = copy_mode;
+        self.trailing_cursor_cells = trailing_cursor_cells;
         self.background = background;
         self.offset = offset;
         self.columns = term.columns();
@@ -1171,12 +1199,21 @@ impl Renderer {
                 match shape {
                     CursorShape::Beam => solids.push((
                         Rect {
-                            x,
+                            x: if snapshot.trailing_cursor_cells == 0 {
+                                x
+                            } else {
+                                x + cell_width * snapshot.trailing_cursor_cells as f32
+                                    - 2.0 * self.scale
+                            },
                             y,
                             width: 2.0 * self.scale,
                             height: cell_height,
                         },
-                        accent,
+                        if snapshot.copy_mode {
+                            [255, 198, 109]
+                        } else {
+                            accent
+                        },
                     )),
                     CursorShape::HollowBlock => {
                         let t = self.scale.max(1.0);

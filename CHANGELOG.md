@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Ctrl+Shift+Y opens scrollback copy mode. Move or click to position the cursor,
+  press v to select, then y to copy. Copy last command output moves to Ctrl+Shift+U.
+
 ## 0.2.0 — command navigation, links, and smoother interaction
 
 This is a regular release, published as GitHub's Latest release.

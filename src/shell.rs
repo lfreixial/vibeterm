@@ -186,6 +186,34 @@ impl History {
             _ => (),
         }
     }
+    /// In copy mode, move back to a prompt or forward through the row before one.
+    pub fn copy_boundary<T>(&self, term: &Term<T>, previous: bool) -> Option<Point> {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let cursor = term.vi_mode_cursor.point;
+        let prompts = self.commands.iter().chain(self.prompt.iter());
+        let boundaries = prompts.filter_map(|prompt| {
+            let row = prompt - self.origin - i64::from(!previous);
+            if !(i64::from(term.topmost_line().0)..=i64::from(term.bottommost_line().0))
+                .contains(&row)
+            {
+                return None;
+            }
+            let column = if previous {
+                Column(0)
+            } else {
+                term.last_column()
+            };
+            Some(Point::new(Line(row as i32), column))
+        });
+        if previous {
+            boundaries.rev().find(|boundary| *boundary < cursor)
+        } else {
+            boundaries.into_iter().find(|boundary| *boundary > cursor)
+        }
+    }
+
     pub fn navigate<T: EventListener>(&mut self, term: &mut Term<T>, previous: bool) -> bool {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return false;

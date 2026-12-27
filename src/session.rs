@@ -69,6 +69,7 @@ impl Size {
 pub struct Shared {
     pub revision: Arc<AtomicU64>,
     pub dirty: AtomicBool,
+    pub completed: AtomicBool,
     pub exited: AtomicBool,
     pub title: Mutex<String>,
     pub error: Mutex<Option<String>>,
@@ -142,6 +143,7 @@ pub struct Session {
     tx: SyncSender<Command>,
     signal: Arc<UnixStream>,
     pid: i32,
+    explicit_command: bool,
     worker: Option<JoinHandle<()>>,
     _shell_files: Option<tempfile::TempDir>,
 }
@@ -237,6 +239,7 @@ impl Session {
         let shared = Arc::new(Shared {
             revision: Arc::new(AtomicU64::new(0)),
             dirty: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             resize: Mutex::new(None),
             stop: AtomicBool::new(false),
@@ -311,19 +314,22 @@ impl Session {
                         Err(_) => break,
                     },
                 };
+                let mut completed = false;
                 for slice in chunk
                     .iter()
                     .flat_map(|chunk| chunk.chunks(MAX_LOCKED_PARSE))
                 {
                     let mut terminal = term.lock();
                     if integration {
+                        let mut history = state.commands.lock().unwrap();
                         parser.advance(
                             &mut Tracked {
                                 term: &mut *terminal,
-                                history: &mut state.commands.lock().unwrap(),
+                                history: &mut history,
                             },
                             slice,
                         );
+                        completed |= std::mem::take(&mut history.completed);
                     } else {
                         parser.advance(&mut *terminal, slice);
                     }
@@ -333,16 +339,24 @@ impl Session {
                 if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                     let mut terminal = term.lock();
                     if integration {
+                        let mut history = state.commands.lock().unwrap();
                         parser.stop_sync(&mut Tracked {
                             term: &mut *terminal,
-                            history: &mut state.commands.lock().unwrap(),
+                            history: &mut history,
                         });
+                        completed |= std::mem::take(&mut history.completed);
                     } else {
                         parser.stop_sync(&mut *terminal);
                     }
                     state.revision.fetch_add(1, Ordering::Release);
                 }
-                state.notify();
+                // Hidden panes retain dirty damage; completions still need a wake.
+                if completed && !state.completed.swap(true, Ordering::AcqRel) {
+                    state.dirty.store(true, Ordering::Release);
+                    (state.wake)();
+                } else {
+                    state.notify();
+                }
             }
             let mut terminal = term.lock();
             if integration {
@@ -537,6 +551,7 @@ impl Session {
             tx,
             signal: signal_tx,
             pid,
+            explicit_command: !command.is_empty(),
             worker: Some(worker),
             _shell_files: shell_files,
         })
@@ -556,6 +571,27 @@ impl Session {
         Ok(())
     }
 
+    /// Best-effort close guard for explicit commands and foreground jobs.
+    pub fn busy(&self) -> bool {
+        if self.shared.exited.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.explicit_command || self.shared.commands.lock().unwrap().running() {
+            return true;
+        }
+        // /proc stat field 8 is the foreground process group. The process name can contain ')'.
+        std::fs::read_to_string(format!("/proc/{}/stat", self.pid))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")?
+                    .1
+                    .split_whitespace()
+                    .nth(5)?
+                    .parse::<i32>()
+                    .ok()
+            })
+            .is_some_and(|group| group > 0 && group != self.pid)
+    }
     /// The child's current directory, read from procfs. The reactor keeps the child
     /// unreaped until `exited` is set, so the PID cannot belong to another process here.
     pub fn cwd(&self) -> Option<std::path::PathBuf> {

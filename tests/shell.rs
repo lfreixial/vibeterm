@@ -157,3 +157,23 @@ fn recent_commands_are_distinct_searchable_and_independent_of_reflow() {
         "git status"
     );
 }
+
+#[test]
+fn failure_positions_follow_scrollback_and_clear_on_reflow() {
+    let mut h = Harness::new(80, 4, 20);
+    for status in [1, 0, 2, 0, 0] {
+        h.mark('A');
+        h.feed(&format!("$ cmd\r\n\x1b]2;__vibeterm_shell__;C;cmd;END\x07\x1b]2;__vibeterm_shell__;S;{status}\x07"));
+        h.mark('D');
+    }
+    assert!(h.history.previous_failure(&mut h.term));
+    assert!(h.history.previous_failure(&mut h.term));
+    assert_eq!(
+        h.history
+            .visible_failures(h.term.grid().display_offset(), 4)
+            .collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    h.history.resized();
+    assert!(!h.history.previous_failure(&mut h.term));
+}

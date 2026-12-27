@@ -101,14 +101,15 @@ def ensure_focus():
 def key(symbol, modifiers=0):
     ensure_focus()
     code = x.XKeysymToKeycode(display, symbol)
-    if x.XkbKeycodeToKeysym(display, code, 0, 1) == symbol:
+    if (x.XkbKeycodeToKeysym(display, code, 0, 0) != symbol
+            and x.XkbKeycodeToKeysym(display, code, 0, 1) == symbol):
         modifiers |= 1
     for kind, mask in [(2, 1), (3, 2)]:
         event = Event()
         event.key = KeyEvent(kind, 0, 1, display, window, root, 0, 0, 30, 30, 30, 30, modifiers, code, 1)
         assert x.XSendEvent(display, window, 0, mask, C.byref(event))
     x.XFlush(display)
-    time.sleep(0.004)
+    time.sleep(0.012)
 
 def type_text(text):
     for char in text:
@@ -168,6 +169,7 @@ process = subprocess.Popen(launch, env=env, stdout=log, stderr=log)
 try:
     window = wait_for(own_window, "Vibeterm X11 window did not appear")
     time.sleep(0.8)
+    key(0xff0d)
     type_text("printf keyboard-ok > keyboard.txt\n")
     wait_for(lambda: (work / "keyboard.txt").exists(), "Keyboard events did not reach Bash")
     assert (work / "keyboard.txt").read_text() == "keyboard-ok"
@@ -188,6 +190,7 @@ try:
     time.sleep(0.3)
     subprocess.run(["import", "-window", hex(window), str(work / "less.png")], check=True)
     key(ord("q"))
+    time.sleep(0.2)
     type_text("printf tui-returned > tui.txt\n")
     wait_for(lambda: (work / "tui.txt").exists(), "less did not return to shell")
     print("PASS: less alternate screen, PageDown, search, and clean return", flush=True)
@@ -293,6 +296,19 @@ try:
         finally:
             owner.communicate("done\n", timeout=3)
         print("PASS: clipboard paste through bracketed-paste shell mode", flush=True)
+        owner = subprocess.Popen([str(helper), "copy", "printf unwanted > cancelled.txt\ntrue"],
+                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            assert owner.stdout.readline().strip() == "ready"
+            key(ord("V"), 5)
+            time.sleep(0.3)
+            key(0xff1b)
+            type_text("printf safe > preview.txt\n")
+            wait_for(lambda: (work / "preview.txt").exists(), "Paste preview failed to cancel")
+            assert not (work / "cancelled.txt").exists()
+        finally:
+            owner.communicate("done\n", timeout=3)
+        print("PASS: Escape cancels multiline paste before it reaches the PTY", flush=True)
         owner = subprocess.Popen([str(helper), "image"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             assert owner.stdout.readline().strip() == "ready"
@@ -347,6 +363,25 @@ try:
     type_text("exit\n")
     assert process.wait(timeout=5) == 0
     print("PASS: shell exit closes window and reaps process", flush=True)
+    if "--workspace" in sys.argv:
+        process = subprocess.Popen([binary, "--config", str(config), "--restore"],
+                                   env=env, stdout=log, stderr=log)
+        window = wait_for(own_window, "Restored window did not appear")
+        wait_for(lambda: len((work / "shells.txt").read_text().splitlines()) == 10,
+                 "Expected four restored shells in their saved directory")
+        time.sleep(0.5)
+        key(ord("K"), 5)
+        type_text("deploy")
+        key(0xff0d)
+        for remaining in range(4, 0, -1):
+            type_text(f"pwd > restore-{remaining}.txt\n")
+            path = work / f"restore-{remaining}.txt"
+            wait_for(lambda: path.exists() and path.read_text().strip() == str(work),
+                     "Missing shell in restored layout")
+            type_text("exit\n")
+            time.sleep(0.25)
+        assert process.wait(timeout=5) == 0
+        print("PASS: restore saved workspace and close four independent shells", flush=True)
 finally:
     print(f"Artifacts: {work}", flush=True)
     if pointer_original is not None:

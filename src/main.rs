@@ -1,4 +1,5 @@
 mod app;
+mod git_status;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -8,6 +9,12 @@ use vibeterm::config::{self, Config};
 #[derive(Debug, Parser)]
 #[command(version, about = "A native GPU terminal for Linux")]
 pub struct Args {
+    /// Restore the saved tabs, split geometry and working directories.
+    #[arg(long,conflicts_with_all=["directory","command"])]
+    restore: bool,
+    /// Layout file used by Save workspace and --restore.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
     /// Start the shell in this directory.
     #[arg(short = 'd', long)]
     directory: Option<PathBuf>,

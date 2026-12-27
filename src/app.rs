@@ -32,7 +32,7 @@ use vibeterm::{
     session::Session,
     shell,
     watch::ConfigWatcher,
-    workspace::{Axis, Divider, MAX_PANES, MAX_TABS, PaneId, Rect, Workspace},
+    workspace::{Axis, Divider, MAX_PANES, MAX_TABS, PaneId, Rect, SavedLayout, Workspace},
 };
 use winit::{
     application::ApplicationHandler,
@@ -49,6 +49,7 @@ use winit::{
 
 enum Event {
     Wake(PaneId),
+    Git(PaneId, Option<String>),
     Spawned {
         id: PaneId,
         origin: PaneId,
@@ -124,6 +125,9 @@ fn clipboard_worker(proxy: EventLoopProxy<Event>) -> SyncSender<ClipboardCommand
 }
 
 struct SearchUi {
+    all: bool,
+    remaining: Vec<PaneId>,
+    backward: bool,
     query: String,
     status: String,
     token: u64,
@@ -131,6 +135,9 @@ struct SearchUi {
 }
 
 struct Pane {
+    unread: bool,
+    last_status: Option<(u8, Duration)>,
+    git: Option<String>,
     session: Session,
     size: vibeterm::session::Size,
     /// Points added to the window-wide font size for this pane only.
@@ -148,7 +155,22 @@ struct LinkPress {
     gesture: input::ClickGesture,
 }
 
+enum Picker {
+    Actions,
+    History(Vec<shell::Entry>),
+    Panes(Vec<(PaneId, String)>, Option<String>),
+    Themes,
+    Rename,
+    Paste(PaneId, String),
+    Close(Option<PaneId>),
+}
 struct State {
+    git_pending: bool,
+    bindings: actions::Bindings,
+    layout_path: PathBuf,
+    tab_drag: bool,
+    last_divider: Option<(Divider, Instant)>,
+
     renderer: Renderer,
     panes: BTreeMap<PaneId, Pane>,
     workspace: Workspace,
@@ -157,7 +179,7 @@ struct State {
     proxy: EventLoopProxy<Event>,
     directory: PathBuf,
     config_path: PathBuf,
-    palette: Option<(String, usize, Option<Vec<shell::Entry>>)>,
+    palette: Option<(String, usize, Picker)>,
     search: Option<SearchUi>,
     search_worker: SearchWorker,
     _watcher: Option<ConfigWatcher>,
@@ -194,6 +216,20 @@ struct State {
 impl State {
     fn session(&self) -> &Session {
         &self.panes[&self.workspace.active()].session
+    }
+    fn refresh_git(&mut self) {
+        if self.git_pending {
+            return;
+        }
+        let Some(dir) = self.session().cwd() else {
+            return;
+        };
+        let id = self.workspace.active();
+        self.git_pending = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Event::Git(id, crate::git_status::lookup(&dir)));
+        });
     }
     fn metrics(&self) -> CellMetrics {
         self.panes[&self.workspace.active()].metrics
@@ -538,6 +574,8 @@ impl State {
         }
     }
     fn refocus(&mut self) {
+        self.tab_drag = false;
+        self.panes.get_mut(&self.workspace.active()).unwrap().unread = false;
         self.sync_focus();
         self.wheel_lines = input::ScrollAccumulator::default();
         self.link_press = None;
@@ -599,10 +637,11 @@ impl State {
                 }
             }
             Action::NextTab | Action::PreviousTab => self.workspace.tabs.len() > 1,
-            Action::NextPane | Action::PreviousPane => {
+            Action::MaximizePane | Action::NextPane | Action::PreviousPane => {
                 self.workspace.tabs[self.workspace.active_tab].ids().len() > 1
             }
-            Action::Copy => self
+            Action::SendSelection if self.panes.len() < 2 => false,
+            Action::SendSelection | Action::Copy => self
                 .session()
                 .terminal
                 .lock()
@@ -672,6 +711,125 @@ impl State {
                     });
                 });
             }
+            Action::TabColor => {
+                let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+                let colors = [
+                    [114, 182, 255],
+                    [242, 155, 99],
+                    [196, 151, 255],
+                    [112, 210, 160],
+                    [242, 113, 132],
+                ];
+                let next = tab
+                    .color
+                    .and_then(|color| colors.iter().position(|c| *c == color))
+                    .map_or(0, |i| i + 1);
+                tab.color = colors.get(next).copied();
+            }
+            Action::GitStatus => self.refresh_git(),
+            Action::MaximizePane => {
+                let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+                tab.maximized = !tab.maximized;
+                self.refocus();
+            }
+            Action::MoveTabLeft | Action::MoveTabRight => {
+                let pos = self.workspace.active_tab;
+                self.workspace.move_tab(if action == Action::MoveTabLeft {
+                    pos.saturating_sub(1)
+                } else {
+                    pos + 1
+                });
+            }
+            Action::FocusLeft
+            | Action::FocusRight
+            | Action::FocusUp
+            | Action::FocusDown
+            | Action::ResizeLeft
+            | Action::ResizeRight
+            | Action::ResizeUp
+            | Action::ResizeDown => {
+                use Action::*;
+                let axis = if matches!(action, FocusLeft | FocusRight | ResizeLeft | ResizeRight) {
+                    Axis::Columns
+                } else {
+                    Axis::Rows
+                };
+                let positive = matches!(action, FocusRight | FocusDown | ResizeRight | ResizeDown);
+                self.workspace.tabs[self.workspace.active_tab].maximized = false;
+                if matches!(action, FocusLeft | FocusRight | FocusUp | FocusDown) {
+                    self.workspace.focus_direction(
+                        self.renderer.content_rect(self.workspace.tabs.len()),
+                        self.gap(),
+                        axis,
+                        positive,
+                    );
+                } else {
+                    self.workspace
+                        .adjust(axis, if positive { 0.05 } else { -0.05 });
+                }
+                self.refocus();
+            }
+            Action::SaveWorkspace => {
+                let layout = SavedLayout {
+                    workspace: self.workspace.clone(),
+                    directories: self
+                        .panes
+                        .iter()
+                        .map(|(id, p)| {
+                            (
+                                *id,
+                                p.session.cwd().unwrap_or_else(|| self.directory.clone()),
+                            )
+                        })
+                        .collect(),
+                };
+                let proxy = self.proxy.clone();
+                let path = self.layout_path.clone();
+                std::thread::spawn(move || {
+                    let message = match layout.save(&path) {
+                        Ok(()) => format!("Workspace saved to {}", path.display()),
+                        Err(e) => format!("Save failed · {e:#}"),
+                    };
+                    let _ = proxy.send_event(Event::Notice(message));
+                });
+            }
+            Action::OpenConfig => {
+                let path = self.config_path.clone();
+                let editor = config.link_editor.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let open = || -> Result<()> {
+                        std::fs::create_dir_all(path.parent().unwrap())?;
+                        std::fs::OpenOptions::new()
+                            .append(true)
+                            .create(true)
+                            .open(&path)?;
+                        let target = links::Target::File {
+                            path: path.clone(),
+                            line: None,
+                            column: None,
+                        };
+                        anyhow::ensure!(
+                            links::command(&target, path.parent().unwrap(), &editor)?
+                                .status()?
+                                .success(),
+                            "Editor failed"
+                        );
+                        Ok(())
+                    };
+                    if let Err(e) = open() {
+                        let _ = proxy
+                            .send_event(Event::Notice(format!("Open configuration failed · {e}")));
+                    }
+                });
+            }
+            Action::ClosePane if config.confirm_close && self.session().busy() => {
+                self.palette = Some((
+                    String::new(),
+                    0,
+                    Picker::Close(Some(self.workspace.active())),
+                ));
+            }
             Action::ClosePane => self.close_pane(self.workspace.active()),
             Action::NextTab | Action::PreviousTab => {
                 self.workspace.cycle_tab(action == Action::NextTab);
@@ -681,16 +839,16 @@ impl State {
                 self.workspace.cycle_pane(action == Action::NextPane);
                 self.refocus();
             }
-            Action::PreviousCommand | Action::NextCommand => {
+            Action::PreviousFailure | Action::PreviousCommand | Action::NextCommand => {
                 let found = {
                     let session = self.session();
                     let mut term = session.terminal.lock();
-                    session
-                        .shared
-                        .commands
-                        .lock()
-                        .unwrap()
-                        .navigate(&mut term, action == Action::PreviousCommand)
+                    let mut history = session.shared.commands.lock().unwrap();
+                    if action == Action::PreviousFailure {
+                        history.previous_failure(&mut term)
+                    } else {
+                        history.navigate(&mut term, action == Action::PreviousCommand)
+                    }
                 };
                 if found {
                     self.redraw();
@@ -776,16 +934,70 @@ impl State {
                 };
                 self.remeasure(config);
             }
-            Action::Palette | Action::CommandHistory => {
+            Action::Themes
+            | Action::SendSelection
+            | Action::Palette
+            | Action::CommandHistory
+            | Action::SwitchPane
+            | Action::RenameTab => {
                 self.search = None;
                 self.search_worker.cancel();
-                let history = (action == Action::CommandHistory)
-                    .then(|| self.session().shared.commands.lock().unwrap().recent());
-                self.palette = Some((String::new(), 0, history));
+                let mut query = String::new();
+                let picker = match action {
+                    Action::CommandHistory => {
+                        Picker::History(self.session().shared.commands.lock().unwrap().recent())
+                    }
+                    Action::RenameTab => {
+                        query = self.workspace.tabs[self.workspace.active_tab].name.clone();
+                        Picker::Rename
+                    }
+                    Action::Themes => Picker::Themes,
+                    Action::SendSelection | Action::SwitchPane => {
+                        let text = if action == Action::SendSelection {
+                            let Some(text) = self.session().terminal.lock().selection_to_string()
+                            else {
+                                return;
+                            };
+                            if text.len() > vibeterm::session::MAX_INPUT {
+                                self.notice("Selection exceeds 256 KiB");
+                                return;
+                            }
+                            Some(text)
+                        } else {
+                            None
+                        };
+                        let mut rows = Vec::new();
+                        for (index, tab) in self.workspace.tabs.iter().enumerate() {
+                            for id in tab.ids() {
+                                if text.is_some() && id == self.workspace.active() {
+                                    continue;
+                                }
+                                let pane = &self.panes[&id];
+                                let cwd = pane.session.cwd().unwrap_or_default();
+                                rows.push((
+                                    id,
+                                    format!(
+                                        "{} {} · pane {id} · {} · {}",
+                                        index + 1,
+                                        tab.name,
+                                        pane.session.shared.title.lock().unwrap(),
+                                        cwd.display()
+                                    ),
+                                ));
+                            }
+                        }
+                        Picker::Panes(rows, text)
+                    }
+                    _ => Picker::Actions,
+                };
+                self.palette = Some((query, 0, picker));
             }
-            Action::Search => {
+            Action::Search | Action::SearchAll => {
                 self.palette = None;
                 self.search = Some(SearchUi {
+                    all: action == Action::SearchAll,
+                    remaining: Vec::new(),
+                    backward: false,
                     query: String::new(),
                     status: "Type to search · Enter next · Shift Enter previous · Esc close".into(),
                     token: 0,
@@ -796,19 +1008,66 @@ impl State {
         self.redraw();
     }
 
+    fn search_next_pane(&mut self) {
+        let ui = self.search.as_mut().unwrap();
+        while let Some(pane) = ui.remaining.pop() {
+            let Some(p) = self.panes.get(&pane) else {
+                continue;
+            };
+            let request = search::Request {
+                pane,
+                token: ui.token,
+                query: ui.query.clone(),
+                origin: Point::new(Line(0), Column(0)),
+                backward: ui.backward,
+                terminal: p.session.terminal.clone(),
+                revision: p.session.shared.revision.clone(),
+            };
+            ui.status = self
+                .search_worker
+                .submit(request)
+                .err()
+                .unwrap_or_else(|| "Searching all panes…".into());
+            return;
+        }
+        ui.status = "No matching pane".into();
+    }
+
     fn search_submit(&mut self, next: bool, backward: bool) {
         let Some(ui) = &self.search else {
             return;
         };
+        if ui.all {
+            let mut ids: Vec<_> = self.workspace.tabs.iter().flat_map(|t| t.ids()).collect();
+            if backward {
+                ids.reverse();
+            }
+            let index = ids
+                .iter()
+                .position(|id| *id == self.workspace.active())
+                .unwrap();
+            let n = ids.len();
+            ids.rotate_left((index + usize::from(next)) % n);
+            ids.reverse();
+            let ui = self.search.as_mut().unwrap();
+            ui.remaining = ids;
+            ui.backward = backward;
+            ui.matched = None;
+        }
+        let ui = self.search.as_mut().unwrap();
         let query = ui.query.clone();
         let matched = ui.matched.clone();
         let token = self.search_worker.cancel();
-        self.search.as_mut().unwrap().token = token;
+        ui.token = token;
         if query.is_empty() {
             let ui = self.search.as_mut().unwrap();
             ui.status = "Type to search".into();
             ui.matched = None;
             self.session().terminal.lock().selection = None;
+            return;
+        }
+        if ui.all {
+            self.search_next_pane();
             return;
         }
         let pane = self.workspace.active();
@@ -872,6 +1131,18 @@ struct App {
 }
 impl App {
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
+        let layout_path = self
+            .args
+            .workspace
+            .clone()
+            .unwrap_or_else(|| self.config_path.with_file_name("workspace.toml"));
+        let layout_path = std::env::current_dir()?.join(layout_path);
+        let layout = if self.args.restore {
+            Some(SavedLayout::load(&layout_path).context("Restore workspace")?)
+        } else {
+            None
+        };
+        let initial = layout.as_ref().map_or(1, |l| l.workspace.active());
         let attributes = Window::default_attributes()
             .with_title("vibeterm")
             .with_inner_size(LogicalSize::new(1060, 700))
@@ -890,7 +1161,15 @@ impl App {
         let (scale, inner) = (window.scale_factor() as f32, window.inner_size());
         let config = self.config.clone();
         let command = self.args.command.clone();
-        let directory = self.args.directory.clone();
+        let directory = layout
+            .as_ref()
+            .and_then(|l| {
+                l.directories
+                    .iter()
+                    .find(|(id, _)| *id == initial)
+                    .map(|(_, d)| d.clone())
+            })
+            .or_else(|| self.args.directory.clone());
         let proxy = self.proxy.clone();
         let early = std::thread::spawn(move || {
             let mut fonts = fonts
@@ -904,7 +1183,7 @@ impl App {
                 &command,
                 directory.as_deref(),
                 Arc::new(move || {
-                    let _ = proxy.send_event(Event::Wake(1));
+                    let _ = proxy.send_event(Event::Wake(initial));
                 }),
             );
             (fonts, session.map(|session| (session, size)))
@@ -955,21 +1234,29 @@ impl App {
             .as_ref()
             .err()
             .map(|e| format!("Automatic config reload unavailable: {e}"));
-        Ok(State {
+        let mut state = State {
+            layout_path,
+            git_pending: false,
+            bindings: actions::Bindings::new(&self.config.keybindings),
+            tab_drag: false,
+            last_divider: None,
             search: None,
             search_worker,
             _watcher: watcher.ok(),
             panes: BTreeMap::from([(
-                1,
+                initial,
                 Pane {
                     session,
                     size,
                     zoom: 0.0,
                     metrics: renderer.metrics(),
                     snapshot: Snapshot::default(),
+                    unread: false,
+                    last_status: None,
+                    git: None,
                 },
             )]),
-            workspace: Workspace::new(1),
+            workspace: Workspace::new(initial),
             next_id: 2,
             spawning: false,
             proxy: self.proxy.clone(),
@@ -1007,7 +1294,42 @@ impl App {
             wheel_lines: input::ScrollAccumulator::default(),
             title: String::new(),
             ime_position: None,
-        })
+        };
+        if let Some(layout) = layout {
+            state.workspace = layout.workspace;
+            for (id, dir) in layout.directories {
+                state.next_id = state.next_id.max(id + 1);
+                if id == initial {
+                    continue;
+                }
+                let proxy = state.proxy.clone();
+                let session = Session::spawn(
+                    &self.config,
+                    size,
+                    &[],
+                    Some(&dir),
+                    Arc::new(move || {
+                        let _ = proxy.send_event(Event::Wake(id));
+                    }),
+                )?;
+                state.panes.insert(
+                    id,
+                    Pane {
+                        session,
+                        size,
+                        zoom: 0.,
+                        metrics: state.renderer.metrics(),
+                        snapshot: Snapshot::default(),
+                        unread: false,
+                        last_status: None,
+                        git: None,
+                    },
+                );
+            }
+            state.sync_focus();
+            state.resize_panes();
+        }
+        Ok(state)
     }
 }
 
@@ -1037,16 +1359,62 @@ impl ApplicationHandler<Event> for App {
             return;
         }
         match event {
+            Event::Git(id, result) => {
+                state.git_pending = false;
+                if let Some(pane) = state.panes.get_mut(&id) {
+                    pane.git = result;
+                    if id == state.workspace.active() {
+                        state.redraw();
+                    }
+                }
+            }
             Event::Wake(id) => {
-                let Some(pane) = state.panes.get(&id) else {
+                let Some(pane) = state.panes.get_mut(&id) else {
                     return;
                 };
+                let background = !state.workspace.visible(id);
+                let first_activity = background && !pane.unread;
+                pane.unread = background;
+                let completion = if pane.session.shared.completed.swap(false, Ordering::AcqRel) {
+                    pane.session
+                        .shared
+                        .commands
+                        .lock()
+                        .unwrap()
+                        .completion
+                        .take()
+                } else {
+                    None
+                };
+                if let Some(result) = completion {
+                    pane.last_status = Some(result);
+                    pane.git = None;
+                }
                 let error = pane.session.shared.error.lock().unwrap().take();
                 let exited = pane.session.shared.exited.load(Ordering::Acquire);
                 let copies = std::mem::take(&mut *pane.session.shared.clipboard.lock().unwrap());
                 for (slot, text) in copies.into_iter().enumerate() {
                     if let Some(text) = text {
                         state.clipboard(ClipboardCommand::Copy(text, slot == 1));
+                    }
+                }
+                if completion.is_some() && id == state.workspace.active() && self.config.git_status
+                {
+                    state.refresh_git();
+                }
+                if let Some((status, duration)) = completion
+                    && self.config.notify_after_seconds > 0
+                    && duration.as_secs() >= self.config.notify_after_seconds
+                    && (!state.focused || id != state.workspace.active())
+                {
+                    state.notice(format!(
+                        "Pane {id} finished · exit {status} · {:.1}s",
+                        duration.as_secs_f64()
+                    ));
+                    if !state.focused {
+                        state.renderer.window.request_user_attention(Some(
+                            winit::window::UserAttentionType::Informational,
+                        ));
                     }
                 }
                 if let Some(error) = error {
@@ -1061,10 +1429,7 @@ impl ApplicationHandler<Event> for App {
                     event_loop.exit();
                     return;
                 }
-                if state.workspace.tabs[state.workspace.active_tab]
-                    .ids()
-                    .contains(&id)
-                {
+                if first_activity || state.workspace.visible(id) {
                     state.redraw();
                 }
             }
@@ -1088,6 +1453,9 @@ impl ApplicationHandler<Event> for App {
                                 zoom: 0.0,
                                 metrics: state.renderer.metrics(),
                                 snapshot: Snapshot::default(),
+                                unread: false,
+                                last_status: None,
+                                git: None,
                             },
                         );
                         if let Some(axis) = axis {
@@ -1117,11 +1485,51 @@ impl ApplicationHandler<Event> for App {
                     Err(error) => state.notice(error),
                 }
             }
+            Event::Paste(id, Ok(_))
+                if id != state.workspace.active() || state.palette.is_some() =>
+            {
+                state.notice("Paste cancelled · focus changed")
+            }
+            Event::Paste(_, Ok(text)) if text.len() > vibeterm::session::MAX_INPUT => {
+                state.notice("Paste exceeds 256 KiB")
+            }
+            Event::Paste(id, Ok(text))
+                if text.contains(['\r', '\n']) && state.workspace.active() == id =>
+            {
+                state.search = None;
+                state.palette = Some((String::new(), 0, Picker::Paste(id, text)));
+                state.redraw();
+            }
             Event::Paste(id, Ok(text)) => {
                 state.paste(id, &text);
             }
             Event::Paste(_, Err(error)) | Event::Notice(error) => state.notice(error),
             Event::Search(response) => {
+                if state
+                    .search
+                    .as_ref()
+                    .is_some_and(|ui| ui.all && ui.token == response.token)
+                {
+                    if !state.panes.contains_key(&response.pane)
+                        || matches!(response.result, Ok(None))
+                    {
+                        state.search_next_pane();
+                        state.redraw();
+                        return;
+                    }
+                    if response.pane != state.workspace.active()
+                        && matches!(response.result, Ok(Some(_)))
+                    {
+                        let saved = state.search.take();
+                        state.workspace.focus(response.pane);
+                        state.refocus();
+                        state.search = saved;
+                    } else if let Err(error) = &response.result {
+                        state.search.as_mut().unwrap().status = error.clone();
+                        state.redraw();
+                        return;
+                    }
+                }
                 if let Some(ui) = &mut state.search
                     && ui.token == response.token
                     && state.workspace.active() == response.pane
@@ -1142,7 +1550,12 @@ impl ApplicationHandler<Event> for App {
                                 term.selection = Some(selection);
                                 term.scroll_to_point(*found.start());
                                 ui.matched = Some(found);
-                                ui.status = "Enter next · Shift Enter previous · Esc close".into();
+                                ui.status = if ui.all {
+                                    "Enter next pane · Shift Enter previous pane · Esc close"
+                                } else {
+                                    "Enter next · Shift Enter previous · Esc close"
+                                }
+                                .into();
                             }
                             Ok(None) => {
                                 ui.matched = None;
@@ -1169,6 +1582,7 @@ impl ApplicationHandler<Event> for App {
                         }
                         state.renderer.configure_font(&config);
                         state.remeasure(&config);
+                        state.bindings = actions::Bindings::new(&config.keybindings);
                         self.config = config;
                         state.notice("Configuration reloaded");
                     }
@@ -1193,6 +1607,13 @@ impl ApplicationHandler<Event> for App {
                 Ok(text) => state.paste(state.workspace.active(), &text),
                 Err(error) => state.notice(format!("File drop failed: {error:#}")),
             },
+            WindowEvent::CloseRequested
+                if self.config.confirm_close && state.panes.values().any(|p| p.session.busy()) =>
+            {
+                state.search = None;
+                state.palette = Some((String::new(), 0, Picker::Close(None)));
+                state.redraw();
+            }
             WindowEvent::CloseRequested => {
                 for pane in state.panes.values() {
                     pane.session.close();
@@ -1217,6 +1638,9 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::Focused(focused) => {
                 state.focused = focused;
+                if focused {
+                    state.renderer.window.request_user_attention(None);
+                }
                 state.session().terminal.lock().is_focused = focused;
                 if state.mode().contains(TermMode::FOCUS_IN_OUT) {
                     state.report(if focused {
@@ -1226,6 +1650,7 @@ impl ApplicationHandler<Event> for App {
                     });
                 }
                 if !focused {
+                    state.tab_drag = false;
                     state.pressed = None;
                     state.link_press = None;
                     state.selecting = false;
@@ -1315,20 +1740,22 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
                 if state.palette.is_some() {
-                    let items = state.palette_items();
-                    let (query, selected, history) = state.palette.as_mut().unwrap();
-                    let matches = history
-                        .as_ref()
-                        .map(|entries| shell::matching(entries, query));
+                    let items = if matches!(state.palette, Some((_, _, Picker::Actions))) {
+                        state.palette_items()
+                    } else {
+                        Vec::new()
+                    };
+                    let (query, selected, picker) = state.palette.as_mut().unwrap();
+                    let count = || match &*picker {
+                        Picker::History(entries) => shell::matching(entries, query).len(),
+                        Picker::Themes => THEMES.len(),
+                        Picker::Panes(rows, _) => pane_matches(rows, query).count(),
+                        _ => items.len(),
+                    };
                     match key {
                         Key::Named(NamedKey::Escape) => state.palette = None,
                         Key::Named(NamedKey::ArrowDown) => {
-                            *selected = (*selected + 1).min(
-                                matches
-                                    .as_ref()
-                                    .map_or(items.len(), Vec::len)
-                                    .saturating_sub(1),
-                            )
+                            *selected = (*selected + 1).min(count().saturating_sub(1))
                         }
                         Key::Named(NamedKey::ArrowUp) => *selected = selected.saturating_sub(1),
                         Key::Named(NamedKey::Backspace) => {
@@ -1336,21 +1763,55 @@ impl ApplicationHandler<Event> for App {
                             *selected = 0;
                         }
                         Key::Named(NamedKey::Enter) => {
-                            if let Some(matches) = matches {
-                                if let Some(entry) = matches.get(*selected) {
-                                    let command = entry.command.clone();
-                                    state.palette = None;
-                                    state.paste(state.workspace.active(), &command);
-                                    state.redraw();
-                                }
+                            if event.repeat {
                                 return;
                             }
-                            let action = items.get(*selected).map(|(a, _)| *a);
-                            state.palette = None;
-                            if let Some(action) = action {
-                                state.action(action, &mut self.config);
+                            let (query, index, picker) = state.palette.take().unwrap();
+                            match picker {
+                                Picker::History(entries) => {
+                                    if let Some(entry) =
+                                        shell::matching(&entries, &query).get(index)
+                                    {
+                                        state.paste(state.workspace.active(), &entry.command);
+                                    }
+                                }
+                                Picker::Themes => apply_theme(&mut self.config, index),
+                                Picker::Panes(rows, text) => {
+                                    if let Some((id, _)) = pane_matches(&rows, &query).nth(index)
+                                        && state.workspace.focus(*id)
+                                    {
+                                        state.refocus();
+                                        if let Some(text) = text {
+                                            state.palette =
+                                                Some((String::new(), 0, Picker::Paste(*id, text)));
+                                        }
+                                    }
+                                }
+                                Picker::Rename => {
+                                    state.workspace.tabs[state.workspace.active_tab].name = query
+                                        .trim()
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(32)
+                                        .collect();
+                                }
+                                Picker::Close(Some(id)) => state.close_pane(id),
+                                Picker::Close(None) => {
+                                    for pane in state.panes.values() {
+                                        pane.session.close();
+                                    }
+                                    event_loop.exit();
+                                    return;
+                                }
+                                Picker::Paste(id, text) => state.paste(id, &text),
+                                Picker::Actions => {
+                                    if let Some((action, _)) = items.get(index) {
+                                        state.action(*action, &mut self.config);
+                                    }
+                                }
                             }
                         }
+                        _ if matches!(picker, Picker::Paste(..) | Picker::Close(_)) => {}
                         _ => {
                             if !mods.control_key()
                                 && !mods.alt_key()
@@ -1369,12 +1830,15 @@ impl ApplicationHandler<Event> for App {
                     }
                     return;
                 }
-                let action = actions::resolve(
-                    key,
-                    &input::latin(&event.key_without_modifiers(), event.physical_key, mods),
-                    mods,
-                    &self.config.keybindings,
-                );
+                let action = if mods.is_empty() {
+                    None
+                } else {
+                    state.bindings.resolve(
+                        key,
+                        &input::latin(&event.key_without_modifiers(), event.physical_key, mods),
+                        mods,
+                    )
+                };
                 if state.mode().contains(TermMode::VI) {
                     if mods.is_empty() && key.as_ref() == Key::Character("v") {
                         if event.repeat {
@@ -1449,6 +1913,15 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if state.tab_drag {
+                    state.mouse = position;
+                    let width = state.renderer.window.inner_size().width.max(1) as f64
+                        / state.workspace.tabs.len() as f64;
+                    let index = ((position.x / width) as usize).min(state.workspace.tabs.len() - 1);
+                    state.workspace.move_tab(index);
+                    state.redraw();
+                    return;
+                }
                 if let Some(divider) = state.drag.clone()
                     && state.palette.is_none()
                 {
@@ -1549,6 +2022,10 @@ impl ApplicationHandler<Event> for App {
                 ..
             } => {
                 let pressed = button_state == ElementState::Pressed;
+                if button == MouseButton::Left && !pressed && state.tab_drag {
+                    state.tab_drag = false;
+                    return;
+                }
                 if button == MouseButton::Left
                     && !pressed
                     && let Some(mut press) = state.link_press.take()
@@ -1577,6 +2054,15 @@ impl ApplicationHandler<Event> for App {
                     && button == MouseButton::Left
                     && let Some(divider) = state.divider()
                 {
+                    if let Some((previous, time)) = state.last_divider.take()
+                        && divider == previous
+                        && time.elapsed() < Duration::from_millis(400)
+                    {
+                        state.workspace.equalize(&divider);
+                        state.resize();
+                        return;
+                    }
+                    state.last_divider = Some((divider.clone(), Instant::now()));
                     state.drag = Some(divider);
                     state.redraw();
                     return;
@@ -1589,6 +2075,7 @@ impl ApplicationHandler<Event> for App {
                         state.workspace.active_tab =
                             ((state.mouse.x / width) as usize).min(state.workspace.tabs.len() - 1);
                         state.refocus();
+                        state.tab_drag = true;
                         return;
                     }
                     if let Some((id, _)) = state
@@ -1783,7 +2270,15 @@ impl ApplicationHandler<Event> for App {
                     state.set_cursor_icon(icon);
                 }
                 let active = state.workspace.active();
-                let palette = Palette::new(&self.config);
+                let mut preview;
+                let colors = if let Some((_, index, Picker::Themes)) = &state.palette {
+                    preview = self.config.clone();
+                    apply_theme(&mut preview, *index);
+                    &preview
+                } else {
+                    &self.config
+                };
+                let palette = Palette::new(colors);
                 let placements = state.placements();
                 let damage: Vec<_> = placements
                     .iter()
@@ -1791,6 +2286,16 @@ impl ApplicationHandler<Event> for App {
                         let pane = state.panes.get_mut(id).unwrap();
                         pane.session.shared.dirty.store(false, Ordering::Release);
                         let mut term = pane.session.terminal.lock();
+                        pane.snapshot.failed_rows.clear();
+                        if self.config.shell_integration
+                            && !term.mode().contains(TermMode::ALT_SCREEN)
+                        {
+                            let history = pane.session.shared.commands.lock().unwrap();
+                            pane.snapshot.failed_rows.extend(history.visible_failures(
+                                term.grid().display_offset(),
+                                term.screen_lines(),
+                            ));
+                        }
                         let cursor_visible =
                             *id == active && (state.blink_on || term.mode().contains(TermMode::VI));
                         pane.snapshot.update(
@@ -1834,7 +2339,10 @@ impl ApplicationHandler<Event> for App {
                 let status = state
                     .search
                     .as_ref()
-                    .map(|ui| format!("Find > {}{}  ·  {}", ui.query, state.preedit, ui.status))
+                    .map(|ui| {
+                        let scope=if ui.all {"All panes"}else{"Find"};
+                        format!("{scope} > {}{}  ·  {}",ui.query, state.preedit, ui.status)
+                    })
                     .or_else(|| state.notice.clone())
                     .or_else(|| {
                         state.hovered_link.as_ref().map(|(_, link)| {
@@ -1862,8 +2370,13 @@ impl ApplicationHandler<Event> for App {
                             } else {
                                 format!(" · {}pt", current.metrics.font_size)
                             };
+                            let pane=&state.panes[&active];
+                            let result=pane.last_status.map_or_else(String::new,|(code,time)|{
+                                format!(" · exit {code} · {:.2}s",time.as_secs_f64())
+                            });
+                            let git=pane.git.as_ref().map_or_else(String::new,|label|format!(" · {label}"));
                             format!(
-                                "vibeterm / pane {} · {} × {}{font} · Ctrl Shift P commands",
+                                "vibeterm / pane {} · {} × {}{font}{result}{git} · Ctrl Shift P commands",
                                 active,
                                 current.snapshot.columns,
                                 current.snapshot.rows.len()
@@ -1893,20 +2406,96 @@ impl ApplicationHandler<Event> for App {
                     .enumerate()
                     .map(|(index, tab)| TabLabel {
                         text: format!(
-                            "{}  {}",
+                            "{}{}  {}",
                             index + 1,
-                            state.panes[&tab.active]
-                                .session
-                                .shared
-                                .title
-                                .lock()
-                                .unwrap()
+                            if tab.has_activity(|id| state.panes[&id].unread) {
+                                " •"
+                            } else {
+                                ""
+                            },
+                            if tab.name.is_empty() {
+                                state.panes[&tab.active]
+                                    .session
+                                    .shared
+                                    .title
+                                    .lock()
+                                    .unwrap()
+                                    .clone()
+                            } else {
+                                tab.name.clone()
+                            }
                         ),
                         active: index == state.workspace.active_tab,
+                        color: tab.color,
                     })
                     .collect();
-                let overlay = state.palette.as_ref().map(|(query, selected, history)| {
-                    if let Some(entries) = history {
+                let overlay = state.palette.as_ref().map(|(query, selected, picker)| {
+                    if let Picker::Close(id) = picker {
+                        return Overlay {
+                            title: format!(
+                                "Close {} with running processes?",
+                                if id.is_some() { "pane" } else { "window" }
+                            ),
+                            selected: 0,
+                            rows: vec!["Enter closes · Esc keeps working".into()],
+                        };
+                    }
+                    if let Picker::Rename = picker {
+                        return Overlay {
+                            title: format!("Rename tab > {query}{}", state.preedit),
+                            selected: 0,
+                            rows: vec!["Enter saves · Empty resets · Esc cancels".into()],
+                        };
+                    }
+                    if let Picker::Paste(_, text) = picker {
+                        return Overlay {
+                            title: format!(
+                                "Paste {} bytes? Preview only · Enter confirms · Esc cancels",
+                                text.len()
+                            ),
+                            selected: 0,
+                            rows: text
+                                .split(['\r', '\n'])
+                                .take(12)
+                                .map(|line| {
+                                    line.chars()
+                                        .take(160)
+                                        .map(|c| if c.is_control() { '�' } else { c })
+                                        .collect()
+                                })
+                                .collect(),
+                        };
+                    }
+                    if let Picker::Themes = picker {
+                        return Overlay {
+                            title: "Theme · ↑↓ preview · Enter applies · Esc cancels".into(),
+                            selected: *selected,
+                            rows: THEMES
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| {
+                                    format!("{} {}", if i == *selected { ">" } else { " " }, t.0)
+                                })
+                                .collect(),
+                        };
+                    }
+                    if let Picker::Panes(rows, text) = picker {
+                        return Overlay {
+                            title: format!(
+                                "{} > {query}{}",
+                                if text.is_some() { "Send to" } else { "Panes" },
+                                state.preedit
+                            ),
+                            selected: *selected,
+                            rows: pane_matches(rows, query)
+                                .enumerate()
+                                .map(|(i, (_, text))| {
+                                    format!("{} {text}", if i == *selected { ">" } else { " " })
+                                })
+                                .collect(),
+                        };
+                    }
+                    if let Picker::History(entries) = picker {
                         return history_overlay(entries, query, *selected, &state.preedit);
                     }
                     Overlay {
@@ -1957,7 +2546,7 @@ impl ApplicationHandler<Event> for App {
                     .collect();
                 match state.renderer.draw(
                     &frames,
-                    &self.config,
+                    colors,
                     &status,
                     &tabs,
                     overlay.as_ref(),
@@ -2141,4 +2730,26 @@ fn history_overlay(
         selected,
         rows,
     }
+}
+
+fn pane_matches<'a>(
+    rows: &'a [(PaneId, String)],
+    query: &str,
+) -> impl Iterator<Item = &'a (PaneId, String)> {
+    let query = query.to_lowercase();
+    rows.iter()
+        .filter(move |(_, text)| text.to_lowercase().contains(&query))
+}
+
+const THEMES: [(&str, &str, &str, &str); 4] = [
+    ("Graphite", "#d8dee9", "#171b24", "#80cbc4"),
+    ("Midnight", "#e3ebff", "#0b1020", "#8aaaff"),
+    ("Ember", "#f7e7d5", "#211919", "#ffac76"),
+    ("Paper", "#17202a", "#f4f1e9", "#006758"),
+];
+fn apply_theme(config: &mut Config, index: usize) {
+    let (_, fg, bg, accent) = THEMES[index];
+    config.foreground = fg.into();
+    config.background = bg.into();
+    config.accent = accent.into();
 }

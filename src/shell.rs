@@ -82,8 +82,7 @@ pub fn matching<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     entries
         .iter()
         .filter(|entry| {
-            let text = entry.command.to_lowercase();
-            let mut chars = text.chars();
+            let mut chars = entry.command.chars().flat_map(char::to_lowercase);
             query.chars().all(|needle| chars.any(|c| c == needle))
         })
         .collect()
@@ -96,14 +95,21 @@ pub struct History {
     // Absolute row numbers avoid touching every mark on every linefeed.
     origin: i64,
     commands: VecDeque<i64>,
+    failures: std::collections::BTreeSet<i64>,
+    active_prompt: Option<i64>,
     prompt: Option<i64>,
     output_start: Option<(i64, Column)>,
     running: bool,
+    pub(crate) completed: bool,
+    pub completion: Option<(u8, std::time::Duration)>,
     last_output: Option<String>,
     navigation: Option<i64>,
     restricted_region: bool,
 }
 impl History {
+    pub fn running(&self) -> bool {
+        self.running
+    }
     pub fn recent(&self) -> Vec<Entry> {
         self.recent.iter().cloned().collect()
     }
@@ -112,6 +118,8 @@ impl History {
     /// discard coordinates rather than ever navigating/copying an unrelated range.
     pub fn invalidate(&mut self) {
         self.commands.clear();
+        self.failures.clear();
+        self.active_prompt = None;
         self.prompt = None;
         self.output_start = None;
         self.navigation = None;
@@ -126,9 +134,12 @@ impl History {
     fn prune<T>(&mut self, term: &Term<T>) {
         let oldest = self.origin - term.history_size() as i64;
         while self.commands.front().is_some_and(|line| *line < oldest) {
-            self.commands.pop_front();
+            if let Some(old) = self.commands.pop_front() {
+                self.failures.remove(&old);
+            }
         }
     }
+    #[cold]
     fn marker<T: EventListener>(&mut self, term: &Term<T>, mark: &str) {
         if term.mode().contains(TermMode::ALT_SCREEN) || self.restricted_region {
             return;
@@ -142,11 +153,20 @@ impl History {
                 if let Some((command, started)) = self.pending.take()
                     && let Ok(status) = payload.parse::<u8>()
                 {
+                    if let Some(prompt) = self.active_prompt.take()
+                        && status != 0
+                        && self.commands.back() == Some(&prompt)
+                    {
+                        self.failures.insert(prompt);
+                    }
+                    let duration = started.elapsed();
+                    self.completed = true;
+                    self.completion = Some((status, duration));
                     self.recent.retain(|entry| entry.command != command);
                     self.recent.push_front(Entry {
                         command,
                         status,
-                        duration: started.elapsed(),
+                        duration,
                     });
                     self.recent.truncate(MAX_COMMANDS);
                 }
@@ -160,12 +180,16 @@ impl History {
                     && !payload.starts_with(char::is_whitespace)
                     && !payload.chars().any(char::is_control))
                 .then(|| (payload.into(), std::time::Instant::now()));
-                if let Some(prompt) = self.prompt.take() {
+                self.active_prompt = self.prompt.take();
+                if let Some(prompt) = self.active_prompt {
+                    self.failures.remove(&prompt);
                     if self.commands.back() != Some(&prompt) {
                         self.commands.push_back(prompt);
                     }
-                    if self.commands.len() > MAX_COMMANDS {
-                        self.commands.pop_front();
+                    if self.commands.len() > MAX_COMMANDS
+                        && let Some(old) = self.commands.pop_front()
+                    {
+                        self.failures.remove(&old);
                     }
                 }
                 self.output_start = Some((line, point.column));
@@ -263,7 +287,19 @@ impl History {
         }
     }
 
+    pub fn visible_failures(&self, offset: usize, rows: usize) -> impl Iterator<Item = usize> + '_ {
+        let top = self.origin - offset as i64;
+        self.failures
+            .range(top..top + rows as i64)
+            .map(move |line| (line - top) as usize)
+    }
+    pub fn previous_failure<T: EventListener>(&mut self, term: &mut Term<T>) -> bool {
+        self.jump(term, true, true)
+    }
     pub fn navigate<T: EventListener>(&mut self, term: &mut Term<T>, previous: bool) -> bool {
+        self.jump(term, previous, false)
+    }
+    fn jump<T: EventListener>(&mut self, term: &mut Term<T>, previous: bool, failed: bool) -> bool {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return false;
         }
@@ -280,7 +316,9 @@ impl History {
             } else {
                 top
             });
-        let target = if previous {
+        let target = if failed {
+            self.failures.range(..from).next_back()
+        } else if previous {
             self.commands.iter().rev().find(|line| **line < from)
         } else {
             self.commands.iter().find(|line| **line > from)
@@ -340,14 +378,17 @@ impl<T: EventListener> Handler for Tracked<'_, T> {
     }
     #[inline]
     fn input(&mut self, c: char) {
+        // A restored cursor may still need to wrap after a resize.
+        // Leave width calculations and mode checks off the common input path.
         let cursor = &self.term.grid().cursor;
-        if (cursor.input_needs_wrap || cursor.point.column.0 + 1 >= self.term.columns())
+        let at_edge = cursor.point.column.0 + 1 >= self.term.columns();
+        if (at_edge | cursor.input_needs_wrap)
             && cursor.point.line.0 == self.term.screen_lines() as i32 - 1
             && self.term.mode().contains(TermMode::LINE_WRAP)
             && c.width()
                 .is_some_and(|width| width > 0 && (cursor.input_needs_wrap || width == 2))
         {
-            self.will_linefeed();
+            self.scroll(1);
         }
         self.term.input(c);
     }

@@ -1,11 +1,28 @@
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    MaximizePane,
+    SwitchPane,
+    RenameTab,
+    TabColor,
+    GitStatus,
+    SaveWorkspace,
+    OpenConfig,
+    MoveTabLeft,
+    MoveTabRight,
+    FocusLeft,
+    ResizeLeft,
+    FocusRight,
+    ResizeRight,
+    FocusUp,
+    ResizeUp,
+    FocusDown,
+    ResizeDown,
     NewTab,
     SplitColumns,
     SplitRows,
@@ -14,12 +31,16 @@ pub enum Action {
     PreviousTab,
     NextPane,
     PreviousPane,
+    SearchAll,
+    Themes,
+    SendSelection,
     Search,
     Palette,
     CommandHistory,
     SelectText,
     Copy,
     Paste,
+    PreviousFailure,
     PreviousCommand,
     NextCommand,
     CopyLastOutput,
@@ -31,7 +52,48 @@ pub enum Action {
     PaneZoomOut,
     PaneZoomReset,
 }
-pub const ACTIONS: [(Action, &str, &str); 24] = [
+pub const ACTIONS: [(Action, &str, &str); 45] = [
+    (
+        Action::MaximizePane,
+        "Toggle maximized pane",
+        "Ctrl+Shift+m",
+    ),
+    (Action::SwitchPane, "Switch to pane", "Ctrl+Shift+k"),
+    (Action::TabColor, "Cycle tab color", ""),
+    (Action::GitStatus, "Refresh Git status", ""),
+    (Action::RenameTab, "Rename tab", "Ctrl+Shift+n"),
+    (Action::SaveWorkspace, "Save workspace", "Ctrl+Shift+s"),
+    (Action::OpenConfig, "Open configuration", ""),
+    (Action::MoveTabLeft, "Move tab left", ""),
+    (Action::MoveTabRight, "Move tab right", ""),
+    (Action::FocusLeft, "Focus pane left", "Ctrl+Alt+ArrowLeft"),
+    (
+        Action::ResizeLeft,
+        "Move divider left",
+        "Ctrl+Alt+Shift+ArrowLeft",
+    ),
+    (
+        Action::FocusRight,
+        "Focus pane right",
+        "Ctrl+Alt+ArrowRight",
+    ),
+    (
+        Action::ResizeRight,
+        "Move divider right",
+        "Ctrl+Alt+Shift+ArrowRight",
+    ),
+    (Action::FocusUp, "Focus pane up", "Ctrl+Alt+ArrowUp"),
+    (
+        Action::ResizeUp,
+        "Move divider up",
+        "Ctrl+Alt+Shift+ArrowUp",
+    ),
+    (Action::FocusDown, "Focus pane down", "Ctrl+Alt+ArrowDown"),
+    (
+        Action::ResizeDown,
+        "Move divider down",
+        "Ctrl+Alt+Shift+ArrowDown",
+    ),
     (Action::NewTab, "New tab", "Ctrl+Shift+t"),
     (Action::SplitColumns, "Split side by side", "Ctrl+Shift+e"),
     (Action::SplitRows, "Split above and below", "Ctrl+Shift+o"),
@@ -43,6 +105,14 @@ pub const ACTIONS: [(Action, &str, &str); 24] = [
         Action::PreviousPane,
         "Previous pane",
         "Ctrl+Shift+ArrowLeft",
+    ),
+    (Action::SearchAll, "Search all panes", "Ctrl+Shift+g"),
+    (Action::Themes, "Preview color themes", ""),
+    (Action::SendSelection, "Send selection to pane", ""),
+    (
+        Action::PreviousFailure,
+        "Jump to previous failed command",
+        "Ctrl+Shift+j",
     ),
     (Action::Search, "Search scrollback", "Ctrl+Shift+f"),
     (
@@ -172,25 +242,43 @@ fn name(key: &Key) -> Option<String> {
         _ => None,
     }
 }
-/// `unshifted` is the key without modifiers, so "Ctrl+Shift+=" matches although
-/// Shift turns `=` into `+` on the logical key.
+/// Compile on config changes. Ordinary typing takes the empty-modifier fast path.
+pub struct Bindings(Vec<(Action, Chord)>);
+impl Bindings {
+    pub fn new(overrides: &BTreeMap<Action, String>) -> Self {
+        let mut chords: Vec<_> = ACTIONS
+            .iter()
+            .filter_map(|(a, _, _)| {
+                let value = label(*a, overrides);
+                parse(value).ok().map(|chord| (*a, chord))
+            })
+            .collect();
+        if !overrides.contains_key(&Action::Paste) {
+            chords.push((Action::Paste, parse("Shift+Insert").unwrap()));
+        }
+        Self(chords)
+    }
+    pub fn resolve(&self, key: &Key, unshifted: &Key, modifiers: ModifiersState) -> Option<Action> {
+        if modifiers.is_empty() {
+            return None;
+        }
+        let mut candidates = self
+            .0
+            .iter()
+            .filter(|(_, c)| c.modifiers == modifiers)
+            .peekable();
+        candidates.peek()?;
+        let names = [name(key)?, name(unshifted).unwrap_or_default()];
+        candidates.find_map(|(action, c)| names.contains(&c.key).then_some(*action))
+    }
+}
 pub fn resolve(
     key: &Key,
     unshifted: &Key,
     modifiers: ModifiersState,
     overrides: &BTreeMap<Action, String>,
 ) -> Option<Action> {
-    let names = [name(key)?, name(unshifted).unwrap_or_default()];
-    if *key == Key::Named(NamedKey::Insert)
-        && modifiers == ModifiersState::SHIFT
-        && !overrides.contains_key(&Action::Paste)
-    {
-        return Some(Action::Paste);
-    }
-    ACTIONS.iter().find_map(|(action, _, _)| {
-        let chord = parse(label(*action, overrides)).ok()?;
-        (names.contains(&chord.key) && chord.modifiers == modifiers).then_some(*action)
-    })
+    Bindings::new(overrides).resolve(key, unshifted, modifiers)
 }
 #[cfg(test)]
 mod tests {

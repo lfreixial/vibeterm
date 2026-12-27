@@ -7,11 +7,12 @@ with `shell_integration = false`; this takes effect for new panes.
 
 | Action | Default shortcut |
 | --- | --- |
+| Search command history | Ctrl+Shift+H |
 | Previous command | Ctrl+Shift+Up |
 | Next command / return to bottom | Ctrl+Shift+Down |
 | Copy last command output | Ctrl+Shift+U |
 
-The command palette exposes the same actions. Override `previous_command`,
+The command palette exposes the same actions. Override `command_history`, `previous_command`,
 `next_command`, or `copy_last_output` in `[keybindings]` as usual. Commands already
 visible near the bottom may not move the viewport; repeated Up continues to older
 commands. These actions operate on the focused pane.
@@ -21,6 +22,21 @@ stderr, with styling removed and soft-wrapped lines joined. It excludes the echo
 command and prompt. While a command runs, the previous completed output is still
 available. Empty output copies an empty string. A command completes when the shell
 returns to its prompt; a command that exits/replaces the shell has no completion hook.
+
+## Command history
+
+Type letters in order to filter recent commands, ignoring case. For example,
+`cgt` matches `cargo test`. Use ↑/↓ and Enter to paste into the focused pane
+without sending a newline. Review the text before running it. Terminal programs
+can emit shell markers too.
+
+Each pane keeps up to 1,024 distinct completed commands in memory, newest first.
+Repeats update the exit code and elapsed time. Resizing preserves this list.
+Closing the pane clears it. VibeTerm does not import or write shell history files.
+Bash uses newly recorded history entries and Zsh uses its preexec command text.
+The hooks skip leading whitespace and control characters. The picker omits
+entries over 1,024 bytes and incomplete markers. Commands may contain secrets.
+Set `shell_integration = false` to disable the hooks for new panes.
 
 ## Limits and shell compatibility
 

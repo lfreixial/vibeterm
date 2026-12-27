@@ -16,6 +16,7 @@ pub enum Action {
     PreviousPane,
     Search,
     Palette,
+    CommandHistory,
     SelectText,
     Copy,
     Paste,
@@ -30,7 +31,7 @@ pub enum Action {
     PaneZoomOut,
     PaneZoomReset,
 }
-pub const ACTIONS: [(Action, &str, &str); 23] = [
+pub const ACTIONS: [(Action, &str, &str); 24] = [
     (Action::NewTab, "New tab", "Ctrl+Shift+t"),
     (Action::SplitColumns, "Split side by side", "Ctrl+Shift+e"),
     (Action::SplitRows, "Split above and below", "Ctrl+Shift+o"),
@@ -44,6 +45,11 @@ pub const ACTIONS: [(Action, &str, &str); 23] = [
         "Ctrl+Shift+ArrowLeft",
     ),
     (Action::Search, "Search scrollback", "Ctrl+Shift+f"),
+    (
+        Action::CommandHistory,
+        "Search command history",
+        "Ctrl+Shift+h",
+    ),
     (Action::Palette, "Command palette", "Ctrl+Shift+p"),
     (Action::SelectText, "Select terminal text", "Ctrl+Shift+y"),
     (Action::Copy, "Copy selection", "Ctrl+Shift+c"),

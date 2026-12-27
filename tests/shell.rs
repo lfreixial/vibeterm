@@ -132,3 +132,28 @@ fn tracking_does_not_change_terminal_rendering() {
         }
     }
 }
+
+#[test]
+fn recent_commands_are_distinct_searchable_and_independent_of_reflow() {
+    let mut h = Harness::new(80, 5, 10);
+    for (command, status) in [
+        ("cargo test", 1),
+        ("git status", 0),
+        ("cargo test", 0),
+        (" secret", 0),
+        ("", 1),
+    ] {
+        h.feed(&format!(
+            "\x1b]2;__vibeterm_shell__;C;{command};END\x07\x1b]2;__vibeterm_shell__;S;{status}\x07"
+        ));
+    }
+    h.history.invalidate();
+    let entries = h.history.recent();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].command, "cargo test");
+    assert_eq!(entries[0].status, 0);
+    assert_eq!(
+        vibeterm::shell::matching(&entries, "GiS")[0].command,
+        "git status"
+    );
+}

@@ -30,6 +30,7 @@ use vibeterm::{
     },
     search::{self, SearchWorker},
     session::Session,
+    shell,
     watch::ConfigWatcher,
     workspace::{Axis, Divider, MAX_PANES, MAX_TABS, PaneId, Rect, Workspace},
 };
@@ -156,7 +157,7 @@ struct State {
     proxy: EventLoopProxy<Event>,
     directory: PathBuf,
     config_path: PathBuf,
-    palette: Option<(String, usize)>,
+    palette: Option<(String, usize, Option<Vec<shell::Entry>>)>,
     search: Option<SearchUi>,
     search_worker: SearchWorker,
     _watcher: Option<ConfigWatcher>,
@@ -615,7 +616,7 @@ impl State {
         let query = self
             .palette
             .as_ref()
-            .map(|(q, _)| q.to_lowercase())
+            .map(|(q, _, _)| q.to_lowercase())
             .unwrap_or_default();
         ACTIONS
             .iter()
@@ -775,10 +776,12 @@ impl State {
                 };
                 self.remeasure(config);
             }
-            Action::Palette => {
+            Action::Palette | Action::CommandHistory => {
                 self.search = None;
                 self.search_worker.cancel();
-                self.palette = Some((String::new(), 0));
+                let history = (action == Action::CommandHistory)
+                    .then(|| self.session().shared.commands.lock().unwrap().recent());
+                self.palette = Some((String::new(), 0, history));
             }
             Action::Search => {
                 self.palette = None;
@@ -1254,7 +1257,7 @@ impl ApplicationHandler<Event> for App {
                         state.search_submit(false, false);
                     }
                     state.redraw();
-                } else if let Some((query, selected)) = &mut state.palette {
+                } else if let Some((query, selected, _)) = &mut state.palette {
                     if query.len() + text.len() <= 256 {
                         query.push_str(&text);
                         *selected = 0;
@@ -1313,11 +1316,19 @@ impl ApplicationHandler<Event> for App {
                 }
                 if state.palette.is_some() {
                     let items = state.palette_items();
-                    let (query, selected) = state.palette.as_mut().unwrap();
+                    let (query, selected, history) = state.palette.as_mut().unwrap();
+                    let matches = history
+                        .as_ref()
+                        .map(|entries| shell::matching(entries, query));
                     match key {
                         Key::Named(NamedKey::Escape) => state.palette = None,
                         Key::Named(NamedKey::ArrowDown) => {
-                            *selected = (*selected + 1).min(items.len().saturating_sub(1))
+                            *selected = (*selected + 1).min(
+                                matches
+                                    .as_ref()
+                                    .map_or(items.len(), Vec::len)
+                                    .saturating_sub(1),
+                            )
                         }
                         Key::Named(NamedKey::ArrowUp) => *selected = selected.saturating_sub(1),
                         Key::Named(NamedKey::Backspace) => {
@@ -1325,6 +1336,15 @@ impl ApplicationHandler<Event> for App {
                             *selected = 0;
                         }
                         Key::Named(NamedKey::Enter) => {
+                            if let Some(matches) = matches {
+                                if let Some(entry) = matches.get(*selected) {
+                                    let command = entry.command.clone();
+                                    state.palette = None;
+                                    state.paste(state.workspace.active(), &command);
+                                    state.redraw();
+                                }
+                                return;
+                            }
                             let action = items.get(*selected).map(|(a, _)| *a);
                             state.palette = None;
                             if let Some(action) = action {
@@ -1885,28 +1905,33 @@ impl ApplicationHandler<Event> for App {
                         active: index == state.workspace.active_tab,
                     })
                     .collect();
-                let overlay = state.palette.as_ref().map(|(query, selected)| Overlay {
-                    title: format!("Commands > {query}{}", state.preedit),
-                    selected: *selected,
-                    rows: state
-                        .palette_items()
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (action, label))| {
-                            format!(
-                                "{} {}   {}{}",
-                                if i == *selected { ">" } else { " " },
-                                label,
-                                actions::label(*action, &self.config.keybindings),
-                                if state.enabled(*action) {
-                                    ""
-                                } else {
-                                    "  [unavailable]"
-                                }
-                            )
-                        })
-                        .chain(std::iter::once("↑↓ choose · Enter run · Esc close".into()))
-                        .collect(),
+                let overlay = state.palette.as_ref().map(|(query, selected, history)| {
+                    if let Some(entries) = history {
+                        return history_overlay(entries, query, *selected, &state.preedit);
+                    }
+                    Overlay {
+                        title: format!("Commands > {query}{}", state.preedit),
+                        selected: *selected,
+                        rows: state
+                            .palette_items()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (action, label))| {
+                                format!(
+                                    "{} {}   {}{}",
+                                    if i == *selected { ">" } else { " " },
+                                    label,
+                                    actions::label(*action, &self.config.keybindings),
+                                    if state.enabled(*action) {
+                                        ""
+                                    } else {
+                                        "  [unavailable]"
+                                    }
+                                )
+                            })
+                            .chain(std::iter::once("↑↓ choose · Enter run · Esc close".into()))
+                            .collect(),
+                    }
                 });
                 let highlighted = state
                     .drag
@@ -2082,4 +2107,38 @@ pub fn run(args: Args, config: Config, config_path: PathBuf) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+fn history_overlay(
+    entries: &[shell::Entry],
+    query: &str,
+    selected: usize,
+    preedit: &str,
+) -> Overlay {
+    let mut rows: Vec<_> = shell::matching(entries, query)
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let cursor = if i == selected { ">" } else { " " };
+            format!(
+                "{cursor} exit {:3}  {:6.2}s  {}",
+                entry.status,
+                entry.duration.as_secs_f64(),
+                entry.command
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        let message = if entries.is_empty() {
+            "No completed commands in this pane · requires Bash or Zsh integration"
+        } else {
+            "No matches"
+        };
+        rows.push(message.into());
+    }
+    Overlay {
+        title: format!("History > {query}{preedit}   · Enter inserts · Esc closes"),
+        selected,
+        rows,
+    }
 }

@@ -67,8 +67,32 @@ pub fn prepare(
     Ok(Some(dir))
 }
 
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub command: String,
+    pub status: u8,
+    pub duration: std::time::Duration,
+}
+
+pub fn matching<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
+    if query.is_empty() {
+        return entries.iter().collect();
+    }
+    let query = query.to_lowercase();
+    entries
+        .iter()
+        .filter(|entry| {
+            let text = entry.command.to_lowercase();
+            let mut chars = text.chars();
+            query.chars().all(|needle| chars.any(|c| c == needle))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct History {
+    recent: VecDeque<Entry>,
+    pending: Option<(String, std::time::Instant)>,
     // Absolute row numbers avoid touching every mark on every linefeed.
     origin: i64,
     commands: VecDeque<i64>,
@@ -80,6 +104,10 @@ pub struct History {
     restricted_region: bool,
 }
 impl History {
+    pub fn recent(&self) -> Vec<Entry> {
+        self.recent.iter().cloned().collect()
+    }
+
     /// Reflow/editing can make old coordinates ambiguous. Keep the completed copy,
     /// discard coordinates rather than ever navigating/copying an unrelated range.
     pub fn invalidate(&mut self) {
@@ -108,9 +136,30 @@ impl History {
         self.prune(term);
         let point = term.grid().cursor.point;
         let line = self.origin + i64::from(point.line.0);
+        let (mark, payload) = mark.split_once(';').unwrap_or((mark, ""));
         match mark {
+            "S" => {
+                if let Some((command, started)) = self.pending.take()
+                    && let Ok(status) = payload.parse::<u8>()
+                {
+                    self.recent.retain(|entry| entry.command != command);
+                    self.recent.push_front(Entry {
+                        command,
+                        status,
+                        duration: started.elapsed(),
+                    });
+                    self.recent.truncate(MAX_COMMANDS);
+                }
+            }
             "A" => self.prompt = Some(line),
             "C" => {
+                // Ignore truncated OSC strings (including parser parameter limits).
+                let payload = payload.strip_suffix(";END").unwrap_or_default();
+                self.pending = (!payload.is_empty()
+                    && payload.len() <= 1024
+                    && !payload.starts_with(char::is_whitespace)
+                    && !payload.chars().any(char::is_control))
+                .then(|| (payload.into(), std::time::Instant::now()));
                 if let Some(prompt) = self.prompt.take() {
                     if self.commands.back() != Some(&prompt) {
                         self.commands.push_back(prompt);

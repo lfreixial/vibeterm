@@ -56,7 +56,8 @@ Bash and Zsh panes automatically get command navigation and output copying:
 - **Ctrl+Shift+Up / Down:** jump to the previous / next command in scrollback.
 - **Ctrl+Shift+Y:** enter copy mode. Click or move to the starting cell and press v to anchor the highlight. Click the ending cell, adjust with arrows or h/j/k/l, jump by page with Page Up/Down, or use g/G for the first/last scrollback row. With shell integration, { jumps back to a prompt and } jumps to the end of the line before the next prompt. Without a prompt boundary in that direction, the braces move by blank-line paragraphs. Press y or Ctrl+Shift+C to copy, or Esc to cancel.
 - **Ctrl+Shift+U:** copy the last completed command's output, without its command or prompt.
-- All three actions also appear in the command palette (**Ctrl+Shift+P**).
+- **Ctrl+Shift+H** opens fuzzy command history for this pane with exit codes and durations. Use ↑/↓ to select and Enter to insert the command for editing. Esc cancels.
+- All four actions also appear in the command palette (**Ctrl+Shift+P**).
 
 Your startup files are read as usual and are never edited. Set `shell_integration = false`
 to disable automatic hooks for new panes. Explicit `-e` commands are unchanged.
@@ -124,7 +125,8 @@ limited to 64 KiB; existing shells keep running when the configured shell change
 | Close active pane | Ctrl+Shift+W |
 | Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
 | Next / previous pane | Ctrl+Shift+Right / Left |
-| Search history | Ctrl+Shift+F |
+| Search command history | Ctrl+Shift+H |
+| Search scrollback | Ctrl+Shift+F |
 | Command palette | Ctrl+Shift+P |
 | Copy selection | Ctrl+Shift+C |
 | Paste clipboard | Ctrl+Shift+V or Shift+Insert |
@@ -177,7 +179,8 @@ Hold **Ctrl** over a URL or file reference to underline it and preview its targe
 HTTP(S) OSC 8 hyperlinks, wrapped text, and scrollback. Websites must include
 `http://` or `https://`; bare names such as `google.com` are treated only as local
 file candidates and never fall back to opening a website. Relative file paths use the
-clicked pane's current shell directory. Quoted paths may contain spaces.
+clicked pane's current shell directory. Quoted paths may contain spaces. You can also click the line number in
+`File "my folder/app.py", line 42` or `"my folder/app.py":42:7`.
 
 To open `src/main.rs:42:7` at a specific editor location, configure an external GUI
 editor, for example `link_editor = ["code", "--goto", "{path}:{line}:{column}"]`.

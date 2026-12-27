@@ -210,3 +210,23 @@ fn single_click_opening_is_explicitly_opt_in() {
     );
     assert!(Config::parse("link_single_click = 'yes'").is_err());
 }
+
+#[test]
+fn quoted_diagnostics_include_external_coordinates() {
+    for (text, column) in [
+        (r#"  File "my folder/app.py", line 42, in main"#, None),
+        (r#"'my folder/app.py':42:7: error"#, Some(7)),
+    ] {
+        let term = terminal(text, 80, 4);
+        for hit in ["folder", "42"] {
+            assert_eq!(
+                at(&term, 0, text.find(hit).unwrap()).unwrap().target,
+                Target::File {
+                    path: "my folder/app.py".into(),
+                    line: Some(42),
+                    column
+                }
+            );
+        }
+    }
+}

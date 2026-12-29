@@ -1399,7 +1399,7 @@ impl ApplicationHandler<Event> for App {
             Event::Git(id, result) => {
                 state.git_pending = false;
                 if !state.discard_git_result
-                    && !state.git_next.as_ref().is_some_and(|(next, _)| *next == id)
+                    && state.git_next.as_ref().is_none_or(|(next, _)| *next != id)
                     && let Some(pane) = state.panes.get_mut(&id)
                 {
                     pane.git = result;

@@ -183,7 +183,9 @@ A footer notice reports background commands lasting at least 10 seconds and
 requests window attention when unfocused. Set `notify_after_seconds = 0` to disable
 these alerts. The footer also shows the latest tracked exit code and duration.
 Set `git_status = true` to refresh the active pane's Git branch and dirty marker
-after tracked commands. This invokes Git with a timeout in the shell's directory.
+at startup, on configuration reload, when you switch panes and after tracked
+commands. The reload confirmation clears after 1.5 seconds or when you type.
+Git runs with a timeout in the shell's directory.
 Only enable automatic Git checks in workspaces you trust.
 
 Multiline clipboard pastes show a limited preview before sending. Enter sends

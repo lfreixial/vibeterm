@@ -12,6 +12,21 @@ def run(work, config, key, type_text, wait_for, capture, binary, env):
     config.write_text(base)
     time.sleep(0.4)
 
+    # Compare footer pixels without sending a key that could dismiss the notice.
+    def footer(name):
+        capture(name)
+        return subprocess.check_output([
+            'magick', str(work / name), '-gravity', 'South', '-crop', '100%x3%+0+0',
+            '+repage', '-depth', '8', 'rgb:-',
+        ])
+
+    time.sleep(1.7)  # Let the initial config reload finish.
+    original = footer('footer-original.png')
+    config.write_text(base + '\n# reload footer test\n')
+    wait_for(lambda: footer('footer-reload.png') != original, 'Reload notice did not appear')
+    wait_for(lambda: footer('footer-restored.png') == original, 'Reload notice obscured the footer')
+    print('PASS: reload confirmation clears without keyboard input', flush=True)
+
     def expect(name, value):
         path = work / name
         wait_for(lambda: path.exists() and path.read_text() == value,

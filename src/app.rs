@@ -59,6 +59,7 @@ enum Event {
     },
     Paste(PaneId, std::result::Result<String, String>),
     Notice(String),
+    Flash(String),
     Config(std::result::Result<Config, String>),
     Search(search::Response),
 }
@@ -165,7 +166,11 @@ enum Picker {
     Close(Option<PaneId>),
 }
 struct State {
+    // While one lookup runs, retain only the newest request.
     git_pending: bool,
+    git_next: Option<(PaneId, PathBuf)>,
+    git_enabled: bool,
+    discard_git_result: bool,
     bindings: actions::Bindings,
     layout_path: PathBuf,
     tab_drag: bool,
@@ -207,6 +212,7 @@ struct State {
     next_blink: Instant,
     retry: Option<Instant>,
     notice: Option<String>,
+    notice_until: Option<Instant>,
     reload_pending: bool,
     wheel_pixels: f64,
     wheel_lines: input::ScrollAccumulator,
@@ -218,13 +224,17 @@ impl State {
         &self.panes[&self.workspace.active()].session
     }
     fn refresh_git(&mut self) {
-        if self.git_pending {
-            return;
-        }
         let Some(dir) = self.session().cwd() else {
             return;
         };
-        let id = self.workspace.active();
+        self.lookup_git(self.workspace.active(), dir);
+    }
+    fn lookup_git(&mut self, id: PaneId, dir: PathBuf) {
+        if self.git_pending {
+            self.git_next = Some((id, dir));
+            return;
+        }
+        self.discard_git_result = false;
         self.git_pending = true;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -374,13 +384,25 @@ impl State {
         }
     }
     fn notice(&mut self, message: impl Into<String>) {
+        self.notice_until = None;
         self.notice = Some(message.into());
         self.redraw();
+    }
+    fn flash(&mut self, message: impl Into<String>) {
+        self.notice(message);
+        self.notice_until = Some(Instant::now() + Duration::from_millis(1500));
+    }
+    fn clear_flash(&mut self) {
+        if self.notice_until.take().is_some() {
+            self.notice = None;
+            self.redraw();
+        }
     }
     fn send(&mut self, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
         }
+        self.clear_flash();
         if let Err(error) = self.session().input(bytes) {
             self.notice(error.to_string());
             return;
@@ -551,6 +573,7 @@ impl State {
             let size = self.renderer.pane_size(rect, pane.metrics);
             if pane.size != size {
                 if let Err(error) = pane.session.resize(size) {
+                    self.notice_until = None;
                     self.notice = Some(error.to_string());
                 } else {
                     pane.size = size;
@@ -574,6 +597,10 @@ impl State {
         }
     }
     fn refocus(&mut self) {
+        self.clear_flash();
+        if self.git_enabled {
+            self.refresh_git();
+        }
         self.tab_drag = false;
         self.panes.get_mut(&self.workspace.active()).unwrap().unread = false;
         self.sync_focus();
@@ -665,7 +692,7 @@ impl State {
     }
     fn action(&mut self, action: Action, config: &mut Config) {
         if !self.enabled(action) {
-            self.notice("Action unavailable in the current layout");
+            self.flash("Action unavailable in the current layout");
             return;
         }
         match action {
@@ -726,7 +753,10 @@ impl State {
                     .map_or(0, |i| i + 1);
                 tab.color = colors.get(next).copied();
             }
-            Action::GitStatus => self.refresh_git(),
+            Action::GitStatus => {
+                self.clear_flash();
+                self.refresh_git();
+            }
             Action::MaximizePane => {
                 let tab = &mut self.workspace.tabs[self.workspace.active_tab];
                 tab.maximized = !tab.maximized;
@@ -786,11 +816,11 @@ impl State {
                 let proxy = self.proxy.clone();
                 let path = self.layout_path.clone();
                 std::thread::spawn(move || {
-                    let message = match layout.save(&path) {
-                        Ok(()) => format!("Workspace saved to {}", path.display()),
-                        Err(e) => format!("Save failed · {e:#}"),
+                    let event = match layout.save(&path) {
+                        Ok(()) => Event::Flash(format!("Workspace saved to {}", path.display())),
+                        Err(e) => Event::Notice(format!("Save failed · {e:#}")),
                     };
-                    let _ = proxy.send_event(Event::Notice(message));
+                    let _ = proxy.send_event(event);
                 });
             }
             Action::OpenConfig => {
@@ -853,7 +883,7 @@ impl State {
                 if found {
                     self.redraw();
                 } else {
-                    self.notice("No earlier command in scrollback");
+                    self.flash("No earlier command in scrollback");
                 }
             }
             Action::CopyLastOutput => {
@@ -871,7 +901,7 @@ impl State {
                         .try_send(ClipboardCommand::Copy(output, false))
                         .is_ok()
                     {
-                        self.notice("Copied last command output");
+                        self.flash("Copied last command output");
                     } else {
                         self.notice("Clipboard busy; try again");
                     }
@@ -1237,6 +1267,9 @@ impl App {
         let mut state = State {
             layout_path,
             git_pending: false,
+            git_next: None,
+            git_enabled: self.config.git_status,
+            discard_git_result: false,
             bindings: actions::Bindings::new(&self.config.keybindings),
             tab_drag: false,
             last_divider: None,
@@ -1289,6 +1322,7 @@ impl App {
             next_blink: Instant::now() + Duration::from_millis(600),
             retry: None,
             notice: watcher_error,
+            notice_until: None,
             reload_pending: false,
             wheel_pixels: 0.0,
             wheel_lines: input::ScrollAccumulator::default(),
@@ -1329,6 +1363,9 @@ impl App {
             state.sync_focus();
             state.resize_panes();
         }
+        if state.git_enabled {
+            state.refresh_git();
+        }
         Ok(state)
     }
 }
@@ -1361,11 +1398,19 @@ impl ApplicationHandler<Event> for App {
         match event {
             Event::Git(id, result) => {
                 state.git_pending = false;
-                if let Some(pane) = state.panes.get_mut(&id) {
+                if !state.discard_git_result
+                    && !state.git_next.as_ref().is_some_and(|(next, _)| *next == id)
+                    && let Some(pane) = state.panes.get_mut(&id)
+                {
                     pane.git = result;
                     if id == state.workspace.active() {
                         state.redraw();
                     }
+                }
+                if let Some((next, dir)) = state.git_next.take()
+                    && state.panes.contains_key(&next)
+                {
+                    state.lookup_git(next, dir);
                 }
             }
             Event::Wake(id) => {
@@ -1407,7 +1452,7 @@ impl ApplicationHandler<Event> for App {
                     && duration.as_secs() >= self.config.notify_after_seconds
                     && (!state.focused || id != state.workspace.active())
                 {
-                    state.notice(format!(
+                    state.flash(format!(
                         "Pane {id} finished · exit {status} · {:.1}s",
                         duration.as_secs_f64()
                     ));
@@ -1503,6 +1548,7 @@ impl ApplicationHandler<Event> for App {
             Event::Paste(id, Ok(text)) => {
                 state.paste(id, &text);
             }
+            Event::Flash(message) => state.flash(message),
             Event::Paste(_, Err(error)) | Event::Notice(error) => state.notice(error),
             Event::Search(response) => {
                 if state
@@ -1584,7 +1630,17 @@ impl ApplicationHandler<Event> for App {
                         state.remeasure(&config);
                         state.bindings = actions::Bindings::new(&config.keybindings);
                         self.config = config;
-                        state.notice("Configuration reloaded");
+                        state.git_enabled = self.config.git_status;
+                        if state.git_enabled {
+                            state.refresh_git();
+                        } else {
+                            state.git_next = None;
+                            state.discard_git_result = true;
+                            for pane in state.panes.values_mut() {
+                                pane.git = None;
+                            }
+                        }
+                        state.flash("Configuration reloaded");
                     }
                     Err(error) => state.notice(format!(
                         "Reload rejected; keeping previous settings: {error}"
@@ -2582,6 +2638,12 @@ impl ApplicationHandler<Event> for App {
         let Some(state) = &mut self.state else {
             return;
         };
+        if state
+            .notice_until
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            state.clear_flash();
+        }
         let blink =
             self.config.cursor_blink && state.focused && !state.occluded && state.palette.is_none();
         if blink && Instant::now() >= state.next_blink {
@@ -2607,6 +2669,7 @@ impl ApplicationHandler<Event> for App {
             .into_iter()
             .chain(blink.then_some(state.next_blink))
             .chain(state.autoscroll)
+            .chain(state.notice_until)
             .min();
         event_loop.set_control_flow(
             deadline

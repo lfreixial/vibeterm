@@ -221,3 +221,35 @@ Million-line process wall time without the overlay was 0.565 s before and 0.580 
 after, a single-run difference that does not establish a throughput change.
 Real pointer-drag latency, GPU execution timings and multi-monitor interaction
 still require desktop/manual measurement.
+
+## Workspace and command feedback measurements, 2026-12-27
+
+Compared local release builds against `3dee491` on the same host with the
+MangoHud overlay disabled. The window tests used a private virtual KWin desktop,
+XWayland and the Radeon RX 9070 XT with RADV. Both used the baseline example
+configuration, cursor blink off and no Git subprocesses. The first run of each
+build was excluded from warm startup comparisons because the baseline ran first
+and paid for cold caches.
+
+| Measurement | Baseline | Updated |
+| --- | ---: | ---: |
+| Main-process idle CPU, 4 s | 0.000% | 0.000% |
+| Warm first frame, median of 3 | 35.78 ms | 35.13 ms |
+| One million mixed lines, median of 8 | 0.6840 s | 0.6843 s |
+| Tracked mixed replay, median of 10 | 130.88 MiB/s | 131.85 MiB/s |
+| Tracked plain replay, median of 10 | 124.41 MiB/s | 125.28 MiB/s |
+
+The million-line test alternated launch order after one warmup per build and
+included startup, the Python producer, PTY processing, rendering and exit.
+The replay comparison alternated execution order on CPU 6 using 500,000 lines
+per run. Build the example with `cargo build --release --locked --example replay`
+and run `taskset -c 6 target/release/examples/replay 500000 mixed` or substitute
+`plain`. The runs overlap in range. Small differences at this scale do not
+establish a sustained speedup. Idle CPU is limited by process accounting
+resolution. Startup measures submission of the first frame, excluding any
+later shell readiness. These tests do not measure physical input latency.
+
+Shortcut parsing now happens at startup and config reload. In a separate
+release microbenchmark, 100,000 unmodified key lookups took a median of
+94.91 ms with the old resolver and 0.23 ms with precompiled bindings. That
+measurement covers only dispatch for one non-shortcut character.

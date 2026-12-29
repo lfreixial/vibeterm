@@ -368,6 +368,12 @@ fn bash_integration_preserves_prompt_commands_status_and_copies_real_output() {
         .input(b"printf '\\033[31mhello world\\033[0m\\n'; false\r".to_vec())
         .unwrap();
     wait_for_output(&session, "hello world\n");
+    let entries = session.shared.commands.lock().unwrap().recent();
+    assert_eq!(entries[0].status, 1);
+    assert_eq!(
+        entries[0].command,
+        r"printf '\033[31mhello world\033[0m\n'; false"
+    );
     session
         .input(b"printf '%s:%s\\n' \"$VT_STATUS\" \"$VT_HOOK\"\r".to_vec())
         .unwrap();
@@ -402,6 +408,9 @@ fn zsh_integration_preserves_startup_and_prompt_hooks() {
         .input(b"printf 'hello zsh\\n'; false\r".to_vec())
         .unwrap();
     wait_for_output(&session, "hello zsh\n");
+    let entries = session.shared.commands.lock().unwrap().recent();
+    assert_eq!(entries[0].status, 1);
+    assert_eq!(entries[0].command, r"printf 'hello zsh\n'; false");
     session.input(b"printf '%s:%s:%s:%s\\n' \"$VT_STATUS\" \"$VT_HOOK\" \"$VT_ENV_LOADED\" \"${ZDOTDIR-unset}\"\r".to_vec()).unwrap();
     wait_for_output(&session, "1:kept:yes:unset\n");
     session.input(b"printf no-newline\r".to_vec()).unwrap();
@@ -454,4 +463,19 @@ fn zsh_integration_restores_zdotdir_changed_by_zshenv() {
         .unwrap();
     let expected = format!("yes:yes:{}\n", redirected.display());
     wait_for_output(&session, expected.as_str());
+}
+
+#[test]
+fn close_guard_tracks_running_command_and_hidden_completion() {
+    let (session, _home, _files) = integrated_shell("/bin/bash", "");
+    // This fixture uses -e env to isolate HOME, so the explicit process is protected.
+    assert!(session.busy());
+    session.shared.dirty.store(true, Ordering::Release);
+    session.input(b"sleep 0.3; false\r".to_vec()).unwrap();
+    wait_until(|| session.shared.commands.lock().unwrap().running());
+    wait_until(|| session.shared.completed.load(Ordering::Acquire));
+    wait_until(|| !session.shared.commands.lock().unwrap().running());
+    let (status, duration) = session.shared.commands.lock().unwrap().completion.unwrap();
+    assert_eq!(status, 1);
+    assert!(duration >= Duration::from_millis(250));
 }

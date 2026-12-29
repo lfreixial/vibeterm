@@ -116,6 +116,8 @@ pub struct Snapshot {
     pub cursor: Option<(usize, usize, CursorShape)>,
     pub background: [u8; 3],
     pub offset: usize,
+    pub failed_rows: Vec<usize>,
+    history_size: usize,
     pub columns: usize,
     pub preedit: String,
     copy_mode: bool,
@@ -204,12 +206,9 @@ impl Snapshot {
         let colors = content.colors;
         let offset = content.display_offset;
         self.rows.resize_with(lines, Vec::new);
-        let capture: Box<dyn Iterator<Item = usize>> = if full {
-            Box::new(0..lines)
-        } else {
-            Box::new(rows.iter().copied())
-        };
-        for row in capture {
+        let all = 0..if full { lines } else { 0 };
+        let changed = rows.iter().copied().take(if full { 0 } else { rows.len() });
+        for row in all.chain(changed) {
             let line = Line(row as i32 - offset as i32);
             let cells = &mut self.rows[row];
             cells.clear();
@@ -269,6 +268,7 @@ impl Snapshot {
         self.copy_mode = copy_mode;
         self.trailing_cursor_cells = trailing_cursor_cells;
         self.background = background;
+        self.history_size = term.history_size();
         self.offset = offset;
         self.columns = term.columns();
         self.selection = selection;
@@ -513,6 +513,7 @@ pub struct PaneFrame<'a> {
     pub link: Option<&'a crate::links::Link>,
 }
 pub struct TabLabel {
+    pub color: Option<[u8; 3]>,
     pub text: String,
     pub active: bool,
 }
@@ -1414,6 +1415,35 @@ impl Renderer {
         let mut glyphs = Vec::new();
         if overlay.is_none() {
             for pane in panes {
+                let snap = pane.snapshot;
+                let bar = (2.0 * self.scale).min(self.padding);
+                for &row in &snap.failed_rows {
+                    let y = pane.rect.y + self.padding + row as f32 * pane.metrics.cell_height;
+                    self.rectangle(
+                        &mut vertices,
+                        pane.rect.x + self.padding * 0.35,
+                        y,
+                        bar,
+                        pane.metrics.cell_height,
+                        [231, 99, 90],
+                    );
+                }
+                if snap.offset > 0 && snap.history_size > 0 {
+                    let h = pane.rect.height;
+                    let thumb = (h * snap.rows.len() as f32
+                        / (snap.history_size + snap.rows.len()) as f32)
+                        .max(12. * self.scale)
+                        .min(h);
+                    let y = (h - thumb) * (1. - snap.offset as f32 / snap.history_size as f32);
+                    self.rectangle(
+                        &mut vertices,
+                        pane.rect.x + pane.rect.width - bar,
+                        pane.rect.y + y,
+                        bar,
+                        thumb,
+                        parse_color(&config.accent)?,
+                    );
+                }
                 if let Some(link) = pane.link {
                     let offset = pane.snapshot.offset as i32;
                     let first = (link.start.line.0 + offset).max(0);
@@ -1489,14 +1519,14 @@ impl Renderer {
                         [21, 25, 33]
                     },
                 );
-                if tab.active {
+                if tab.active || tab.color.is_some() {
                     self.rectangle(
                         &mut vertices,
                         x,
                         header - 2.0 * self.scale,
                         width,
                         2.0 * self.scale,
-                        parse_color(&config.accent)?,
+                        tab.color.unwrap_or(parse_color(&config.accent)?),
                     );
                 }
                 let label = format!("{} {}", if tab.active { "●" } else { "○" }, tab.text);

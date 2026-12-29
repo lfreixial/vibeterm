@@ -17,6 +17,9 @@ accent = "#80cbc4"
 # link_single_click = true
 # Optional GUI editor argv for file:line:column references (no shell expansion):
 # link_editor = ["code", "--goto", "{path}:{line}:{column}"]
+confirm_close = true
+notify_after_seconds = 10 # 0 disables long-command alerts
+git_status = false # Run Git after tracked commands in trusted projects
 # shell_integration = true # Bash/Zsh command navigation/output copy; applies to new panes
 # shell = "/bin/zsh"   # Default: $SHELL, then /bin/sh; arguments use CLI -e
 
@@ -24,6 +27,22 @@ accent = "#80cbc4"
 # Use Ctrl, Shift, Alt, Super plus a character or named key (Tab, ArrowLeft, F1...).
 # An empty string disables an action's shortcut. Conflicting shortcuts are rejected.
 # [keybindings]
+# maximize_pane = "Ctrl+Shift+m"
+# switch_pane = "Ctrl+Shift+k"
+# rename_tab = "Ctrl+Shift+n"
+# save_workspace = "Ctrl+Shift+s"
+# previous_failure = "Ctrl+Shift+j"
+# search_all = "Ctrl+Shift+g"
+# focus_left = "Ctrl+Alt+ArrowLeft"
+# focus_right = "Ctrl+Alt+ArrowRight"
+# focus_up = "Ctrl+Alt+ArrowUp"
+# focus_down = "Ctrl+Alt+ArrowDown"
+# resize_left = "Ctrl+Alt+Shift+ArrowLeft"
+# resize_right = "Ctrl+Alt+Shift+ArrowRight"
+# resize_up = "Ctrl+Alt+Shift+ArrowUp"
+# resize_down = "Ctrl+Alt+Shift+ArrowDown"
+# Palette actions without a default shortcut include themes, git_status,
+# open_config, move_tab_left, move_tab_right, tab_color and send_selection.
 # new_tab = "Alt+t"
 # split_columns = "Ctrl+Shift+e"
 # split_rows = "Ctrl+Shift+o"
@@ -36,6 +55,7 @@ accent = "#80cbc4"
 # palette = "Ctrl+Shift+p"
 # copy = "Ctrl+Shift+c"
 # paste = "Ctrl+Shift+v"
+# command_history = "Ctrl+Shift+h"
 # previous_command = "Ctrl+Shift+ArrowUp"
 # next_command = "Ctrl+Shift+ArrowDown"
 # select_text = "Ctrl+Shift+y"

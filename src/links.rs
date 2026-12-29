@@ -119,11 +119,35 @@ fn candidate(text: &str, byte: usize) -> Option<(Target, usize, usize)> {
     for quote in ['\'', '"', '`'] {
         let mut positions = text.match_indices(quote).map(|(i, _)| i);
         while let (Some(start), Some(end)) = (positions.next(), positions.next()) {
-            if byte > start && byte < end {
-                let value = &text[start + 1..end];
-                if let Some(target) = target(value) {
-                    return Some((target, start + 1, end));
-                }
+            if byte <= start {
+                continue;
+            }
+            let suffix = &text[end + 1..];
+            let value = &text[start + 1..end];
+            let location = if let Some(rest) = suffix.strip_prefix(", line ") {
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                (digits > 0).then(|| (8 + digits, format!(":{}", &rest[..digits])))
+            } else {
+                let numbers = suffix
+                    .split(|c: char| !c.is_ascii_digit() && c != ':')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(':');
+                numbers
+                    .starts_with(':')
+                    .then(|| (numbers.len(), numbers.to_string()))
+            };
+            if let Some((len, coords)) = location
+                && byte < end + 1 + len
+                && let Some(file @ Target::File { line: Some(_), .. }) =
+                    target(&format!("{value}{coords}"))
+            {
+                return Some((file, start + 1, end + 1 + len));
+            }
+            if byte < end
+                && let Some(target) = target(value)
+            {
+                return Some((target, start + 1, end));
             }
         }
     }

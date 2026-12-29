@@ -13,11 +13,16 @@ __vibeterm_running=0
 PROMPT_EOL_MARK=$'%{\e]2;__vibeterm_shell__;D\a%}'${PROMPT_EOL_MARK-'%B%S%#%s%b'}
 __vibeterm_preexec() {
     __vibeterm_running=1
-    printf '\e]2;__vibeterm_shell__;C\a' >&2
+    local command_text=${1-}
+    if [[ $command_text == [[:space:]]* || $command_text == *[[:cntrl:]]* || ${#command_text} -gt 1024 ]]; then
+        command_text=''
+    fi
+    printf '\e]2;__vibeterm_shell__;C;%s;END\a' "$command_text" >&2
 }
 __vibeterm_precmd() {
+    local result=$?
     if (( __vibeterm_running )); then
-        printf '\e]2;__vibeterm_shell__;D\a' >&2
+        printf '\e]2;__vibeterm_shell__;S;%s\a\e]2;__vibeterm_shell__;D\a' "$result" >&2
     fi
     __vibeterm_running=0
     printf '\e]2;__vibeterm_shell__;A\a' >&2

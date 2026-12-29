@@ -56,13 +56,32 @@ Bash and Zsh panes automatically get command navigation and output copying:
 - **Ctrl+Shift+Up / Down:** jump to the previous / next command in scrollback.
 - **Ctrl+Shift+Y:** enter copy mode. Click or move to the starting cell and press v to anchor the highlight. Click the ending cell, adjust with arrows or h/j/k/l, jump by page with Page Up/Down, or use g/G for the first/last scrollback row. With shell integration, { jumps back to a prompt and } jumps to the end of the line before the next prompt. Without a prompt boundary in that direction, the braces move by blank-line paragraphs. Press y or Ctrl+Shift+C to copy, or Esc to cancel.
 - **Ctrl+Shift+U:** copy the last completed command's output, without its command or prompt.
-- All three actions also appear in the command palette (**Ctrl+Shift+P**).
+- **Ctrl+Shift+H** opens fuzzy command history for this pane with exit codes and durations. Use ↑/↓ to select and Enter to insert the command for editing. Esc cancels.
+- All four actions also appear in the command palette (**Ctrl+Shift+P**).
 
 Your startup files are read as usual and are never edited. Set `shell_integration = false`
 to disable automatic hooks for new panes. Explicit `-e` commands are unchanged.
 Navigation retains up to 1,024 commands still in scrollback. Reflow or screen editing
 resets navigation; the most recently completed output remains available after resizing.
 See [shell integration](docs/shell-integration.md) for compatibility and limits.
+
+## Save a workspace
+
+Press **Ctrl+Shift+S** to save tab names, colors, order, split ratios, active panes
+and shell directories to `workspace.toml` beside the config file. Run
+`vibeterm --restore` to reopen it. For separate projects, choose the same layout
+path when launching and restoring.
+
+```sh
+vibeterm --workspace ~/.config/vibeterm/backend.toml -d ~/src/backend
+# Arrange the panes and press Ctrl+Shift+S.
+vibeterm --workspace ~/.config/vibeterm/backend.toml --restore
+```
+
+Each restored pane runs a fresh shell. The file contains local directory paths.
+It excludes command history, scrollback, running processes and temporary
+maximization. All saved directories must still exist. Restoration cannot be
+combined with `-e` or `-d`.
 
 ## Build
 
@@ -121,10 +140,19 @@ limited to 64 KiB; existing shells keep running when the configured shell change
 | --- | --- |
 | New tab | Ctrl+Shift+T |
 | Split side by side / above and below | Ctrl+Shift+E / O |
+| Maximize or restore active pane | Ctrl+Shift+M |
+| Focus a neighboring pane | Ctrl+Alt+Arrow |
+| Move nearest divider on that axis | Ctrl+Alt+Shift+Arrow |
+| Find pane by title, tab or directory | Ctrl+Shift+K |
+| Rename tab (empty resets) | Ctrl+Shift+N |
+| Save workspace | Ctrl+Shift+S |
+| Search all panes | Ctrl+Shift+G |
+| Previous failed command | Ctrl+Shift+J |
 | Close active pane | Ctrl+Shift+W |
 | Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
 | Next / previous pane | Ctrl+Shift+Right / Left |
-| Search history | Ctrl+Shift+F |
+| Search command history | Ctrl+Shift+H |
+| Search scrollback | Ctrl+Shift+F |
 | Command palette | Ctrl+Shift+P |
 | Copy selection | Ctrl+Shift+C |
 | Paste clipboard | Ctrl+Shift+V or Shift+Insert |
@@ -139,6 +167,32 @@ limited to 64 KiB; existing shells keep running when the configured shell change
 | Reset focused pane to the window font | Ctrl+Shift+0 |
 | Reload configuration | Ctrl+Shift+R |
 | Clear footer notice (also sends Escape) | Escape |
+
+Drag a tab to reorder it. Double-click a divider to reset its split to 50/50.
+Use **Ctrl+Shift+P** to cycle the tab color, move tabs, open the configuration,
+preview themes, refresh Git status, or send selected text to another pane for
+review. Theme changes last until reload or restart. Enter accepts the preview
+and Esc cancels. A dot marks activity in a hidden tab.
+
+**Ctrl+Shift+G** searches across tabs and splits. Enter and Shift+Enter cycle
+through matching panes. **Ctrl+Shift+F** cycles through matches within one pane.
+A thin scroll indicator appears while reviewing history. Failed Bash and Zsh
+commands have a red mark beside their prompt until reflow or eviction.
+
+A footer notice reports background commands lasting at least 10 seconds and
+requests window attention when unfocused. Set `notify_after_seconds = 0` to disable
+these alerts. The footer also shows the latest tracked exit code and duration.
+Set `git_status = true` to refresh the active pane's Git branch and dirty marker
+at startup, on configuration reload, when you switch panes and after tracked
+commands. The reload confirmation clears after 1.5 seconds or when you type.
+Git runs with a timeout in the shell's directory.
+Only enable automatic Git checks in workspaces you trust.
+
+Multiline clipboard pastes show a limited preview before sending. Enter sends
+the entire paste, which may execute commands in the receiving program. Esc
+cancels. Closing a pane or window with a detected foreground job or live
+`-e` command prompts for confirmation. Set `confirm_close = false` to disable.
+Background jobs may escape detection.
 
 Click a pane or tab to focus it. Limits are eight tabs and 32 total panes; splits
 need enough room for useful cells. Drag the gap between panes to resize a split.
@@ -177,7 +231,8 @@ Hold **Ctrl** over a URL or file reference to underline it and preview its targe
 HTTP(S) OSC 8 hyperlinks, wrapped text, and scrollback. Websites must include
 `http://` or `https://`; bare names such as `google.com` are treated only as local
 file candidates and never fall back to opening a website. Relative file paths use the
-clicked pane's current shell directory. Quoted paths may contain spaces.
+clicked pane's current shell directory. Quoted paths may contain spaces. You can also click the line number in
+`File "my folder/app.py", line 42` or `"my folder/app.py":42:7`.
 
 To open `src/main.rs:42:7` at a specific editor location, configure an external GUI
 editor, for example `link_editor = ["code", "--goto", "{path}:{line}:{column}"]`.

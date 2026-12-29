@@ -15,7 +15,7 @@ impl Rect {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
     Columns,
     Rows,
@@ -27,7 +27,7 @@ pub struct Divider {
     pub axis: Axis,
     rect: Rect,
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 enum Node {
     Pane(PaneId),
     Split {
@@ -67,6 +67,51 @@ fn divide(axis: Axis, ratio: f32, rect: Rect, gap: f32) -> (Rect, Rect) {
     }
 }
 impl Node {
+    fn any(&self, f: &impl Fn(PaneId) -> bool) -> bool {
+        match self {
+            Self::Pane(id) => f(*id),
+            Self::Split { first, second, .. } => first.any(f) || second.any(f),
+        }
+    }
+    fn contains(&self, id: PaneId) -> bool {
+        match self {
+            Self::Pane(p) => *p == id,
+            Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
+        }
+    }
+    fn adjust(&mut self, id: PaneId, axis: Axis, delta: f32) -> bool {
+        let Self::Split {
+            first,
+            second,
+            ratio,
+            axis: split,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let left = first.contains(id);
+        let child = if left { first } else { second };
+        if child.adjust(id, axis, delta) {
+            return true;
+        }
+        if *split != axis {
+            return false;
+        }
+        *ratio = (*ratio + delta).clamp(0.1, 0.9);
+        true
+    }
+    fn valid(&self) -> bool {
+        match self {
+            Self::Pane(_) => true,
+            Self::Split {
+                first,
+                second,
+                ratio,
+                ..
+            } => *ratio > 0. && *ratio < 1. && first.valid() && second.valid(),
+        }
+    }
     fn ids(&self, out: &mut Vec<PaneId>) {
         match self {
             Self::Pane(id) => out.push(*id),
@@ -196,19 +241,28 @@ impl Node {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Tab {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
+    #[serde(skip)]
+    pub maximized: bool,
     root: Node,
     pub active: PaneId,
 }
 impl Tab {
+    pub fn has_activity(&self, f: impl Fn(PaneId) -> bool) -> bool {
+        self.root.any(&f)
+    }
     pub fn ids(&self) -> Vec<PaneId> {
         let mut ids = Vec::new();
         self.root.ids(&mut ids);
         ids
     }
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
@@ -217,10 +271,61 @@ impl Workspace {
     pub fn new(id: PaneId) -> Self {
         Self {
             tabs: vec![Tab {
+                name: String::new(),
+                color: None,
+                maximized: false,
                 root: Node::Pane(id),
                 active: id,
             }],
             active_tab: 0,
+        }
+    }
+    pub fn visible(&self, id: PaneId) -> bool {
+        let t = &self.tabs[self.active_tab];
+        if t.maximized {
+            t.active == id
+        } else {
+            t.root.contains(id)
+        }
+    }
+    pub fn equalize(&mut self, divider: &Divider) {
+        self.tabs[self.active_tab]
+            .root
+            .set_ratio(&divider.path, 0.5);
+    }
+    pub fn adjust(&mut self, axis: Axis, delta: f32) {
+        let tab = &mut self.tabs[self.active_tab];
+        tab.root.adjust(tab.active, axis, delta);
+    }
+    pub fn move_tab(&mut self, index: usize) {
+        if index < self.tabs.len() && index != self.active_tab {
+            let tab = self.tabs.remove(self.active_tab);
+            self.tabs.insert(index, tab);
+            self.active_tab = index;
+        }
+    }
+    pub fn focus_direction(&mut self, rect: Rect, gap: f32, axis: Axis, positive: bool) {
+        let layout = self.placements(rect, gap);
+        let project = |r: Rect| match axis {
+            Axis::Columns => (r.x, r.width, r.y, r.height),
+            Axis::Rows => (r.y, r.height, r.x, r.width),
+        };
+        let Some((_, r)) = layout.iter().find(|(id, _)| *id == self.active()) else {
+            return;
+        };
+        let (a, w, b, h) = project(*r);
+        let best = layout
+            .iter()
+            .filter_map(|(id, r)| {
+                let (x, width, y, height) = project(*r);
+                let distance = if positive { x - a - w } else { a - x - width };
+                let overlap = (b + h).min(y + height) - b.max(y);
+                (distance >= -0.01 && overlap > 0. && *id != self.active())
+                    .then_some((*id, distance, overlap))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)));
+        if let Some((id, ..)) = best {
+            self.focus(id);
         }
     }
     pub fn active(&self) -> PaneId {
@@ -231,6 +336,9 @@ impl Workspace {
     }
     pub fn add_tab(&mut self, id: PaneId) {
         self.tabs.push(Tab {
+            name: String::new(),
+            color: None,
+            maximized: false,
             root: Node::Pane(id),
             active: id,
         });
@@ -238,12 +346,13 @@ impl Workspace {
     }
     pub fn split(&mut self, id: PaneId, axis: Axis) {
         let tab = &mut self.tabs[self.active_tab];
+        tab.maximized = false;
         tab.root.split(tab.active, id, axis);
         tab.active = id;
     }
     pub fn focus(&mut self, id: PaneId) -> bool {
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if tab.ids().contains(&id) {
+            if tab.root.contains(id) {
                 tab.active = id;
                 self.active_tab = index;
                 return true;
@@ -262,7 +371,7 @@ impl Workspace {
         tab.active = ids[(index + if forward { 1 } else { ids.len() - 1 }) % ids.len()];
     }
     pub fn close(&mut self, id: PaneId) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.ids().contains(&id)) else {
+        let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(id)) else {
             return;
         };
         let old = self.tabs.remove(index);
@@ -273,6 +382,9 @@ impl Workspace {
                 index,
                 Tab {
                     root,
+                    name: old.name,
+                    color: old.color,
+                    maximized: false,
                     active: if old.active == id { ids[0] } else { old.active },
                 },
             );
@@ -285,6 +397,9 @@ impl Workspace {
     pub fn dividers(&self, rect: Rect, gap: f32) -> Vec<(Axis, Rect)> {
         let mut out = Vec::new();
         if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.maximized {
+                return out;
+            }
             tab.root.dividers(rect, gap, &mut out);
         }
         out
@@ -293,7 +408,8 @@ impl Workspace {
     /// of grab area on each side of the gap.
     pub fn divider_at(&self, rect: Rect, gap: f32, x: f32, y: f32, slop: f32) -> Option<Divider> {
         self.tabs
-            .get(self.active_tab)?
+            .get(self.active_tab)
+            .filter(|t| !t.maximized)?
             .root
             .divider(rect, gap, x, y, slop)
     }
@@ -317,6 +433,9 @@ impl Workspace {
     pub fn placements(&self, rect: Rect, gap: f32) -> Vec<(PaneId, Rect)> {
         let mut out = Vec::new();
         if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.maximized {
+                return vec![(tab.active, rect)];
+            }
             tab.root.layout(rect, gap, &mut out);
         }
         out
@@ -417,4 +536,114 @@ mod tests {
         w.cycle_tab(true);
         assert_eq!(w.active(), 3);
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SavedLayout {
+    pub workspace: Workspace,
+    pub directories: Vec<(PaneId, std::path::PathBuf)>,
+}
+impl SavedLayout {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let w = &self.workspace;
+        ensure!(
+            w.tabs.len() <= MAX_TABS && w.active_tab < w.tabs.len() && w.count() <= MAX_PANES,
+            "Invalid workspace size or focus"
+        );
+        let mut ids = std::collections::BTreeSet::new();
+        for tab in &w.tabs {
+            ensure!(
+                tab.root.valid()
+                    && tab.root.contains(tab.active)
+                    && tab.name.len() <= 128
+                    && !tab.name.chars().any(char::is_control),
+                "Invalid tab"
+            );
+            for id in tab.ids() {
+                ensure!(
+                    id > 0 && id < i64::MAX as u64 && ids.insert(id),
+                    "Invalid pane ID"
+                );
+            }
+        }
+        for (id, path) in &self.directories {
+            ensure!(
+                ids.remove(id) && path.is_absolute() && path.is_dir(),
+                "Invalid workspace directory for pane {id}"
+            );
+        }
+        ensure!(ids.is_empty(), "Missing pane directory");
+        Ok(())
+    }
+    pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        use std::io::Write;
+        self.validate()?;
+        let data = toml::to_string(self)?;
+        anyhow::ensure!(data.len() <= 65536, "Workspace too large");
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(data.as_bytes())?;
+        if path.try_exists()? {
+            anyhow::ensure!(
+                path.is_file() && !path.is_symlink(),
+                "Workspace must be a regular file"
+            );
+            let _ = Self::read(path)?;
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
+        }
+        Ok(())
+    }
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        let layout = Self::read(path)?;
+        layout.validate()?;
+        Ok(layout)
+    }
+    fn read(path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::io::Read;
+        anyhow::ensure!(path.is_file(), "Expected a workspace file");
+        let mut data = String::new();
+        std::fs::File::open(path)?
+            .take(65537)
+            .read_to_string(&mut data)?;
+        anyhow::ensure!(data.len() <= 65536, "Workspace too large");
+        Ok(toml::from_str(&data)?)
+    }
+}
+
+#[test]
+fn workspace_round_trip_and_controls() {
+    let mut w = Workspace::new(4);
+    w.split(5, Axis::Columns);
+    w.split(6, Axis::Rows);
+    let rect = Rect {
+        x: 0.,
+        y: 0.,
+        width: 800.,
+        height: 600.,
+    };
+    w.focus_direction(rect, 4., Axis::Rows, false);
+    assert_eq!(w.active(), 5);
+    w.adjust(Axis::Columns, 0.1);
+    assert!(w.placements(rect, 4.)[0].1.width > 400.);
+    w.tabs[0].maximized = true;
+    assert_eq!(w.placements(rect, 4.), vec![(5, rect)]);
+    assert!(w.dividers(rect, 4.).is_empty());
+    w.add_tab(7);
+    w.move_tab(0);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.toml");
+    let mut saved = SavedLayout {
+        workspace: w,
+        directories: (4..=7).map(|i| (i, dir.path().to_owned())).collect(),
+    };
+    saved.save(&file).unwrap();
+    let restored = SavedLayout::load(&file).unwrap();
+    assert_eq!(restored.workspace.active(), 7);
+    assert!(!restored.workspace.tabs[1].maximized);
+    saved.directories[0].0 = 5;
+    assert!(saved.validate().is_err());
 }
